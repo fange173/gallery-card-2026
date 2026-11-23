@@ -73,6 +73,8 @@ cards:
       - entity: input_boolean.door_lock_alert_stale_enabled
       - entity: input_number.door_lock_watchdog_timeout_hours
       - entity: input_number.door_lock_watchdog_cooldown_hours
+      - type: divider
+      - entity: input_boolean.door_lock_watchdog_quiet_enabled
       - entity: input_datetime.door_lock_watchdog_quiet_start
       - entity: input_datetime.door_lock_watchdog_quiet_end
       - type: divider

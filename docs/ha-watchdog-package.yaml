@@ -40,6 +40,10 @@ input_boolean:
     name: 提醒 - 录像恢复正常通知
     icon: mdi:check-circle-outline
 
+  door_lock_watchdog_quiet_enabled:
+    name: 启用告警免打扰时段
+    icon: mdi:bell-sleep-outline
+
   # 推送渠道开关
   door_lock_channel_ha_persistent_enabled:
     name: 渠道 - HA 站内持久通知
@@ -542,6 +546,7 @@ script:
             - input_boolean.door_lock_alert_stale_enabled
             - input_boolean.door_lock_alert_mount_enabled
             - input_boolean.door_lock_alert_recovery_enabled
+            - input_boolean.door_lock_watchdog_quiet_enabled
             - input_boolean.door_lock_channel_ha_persistent_enabled
       - service: input_number.set_value
         target:
@@ -647,15 +652,19 @@ automation:
       # 免打扰时段判断（支持跨午夜，如 23:00 ~ 07:30）
       - condition: template
         value_template: >-
-          {% set now_t = now().strftime('%H:%M:%S') %}
-          {% set s = states('input_datetime.door_lock_watchdog_quiet_start') %}
-          {% set e = states('input_datetime.door_lock_watchdog_quiet_end') %}
-          {% if s in ['unknown', 'unavailable', ''] or e in ['unknown', 'unavailable', ''] %}
+          {% if not is_state('input_boolean.door_lock_watchdog_quiet_enabled', 'on') %}
             true
-          {% elif s > e %}
-            {{ not (now_t >= s or now_t < e) }}
           {% else %}
-            {{ not (now_t >= s and now_t < e) }}
+            {% set now_t = now().strftime('%H:%M:%S') %}
+            {% set s = states('input_datetime.door_lock_watchdog_quiet_start') %}
+            {% set e = states('input_datetime.door_lock_watchdog_quiet_end') %}
+            {% if s in ['unknown', 'unavailable', ''] or e in ['unknown', 'unavailable', ''] %}
+              true
+            {% elif s > e %}
+              {{ not (now_t >= s or now_t < e) }}
+            {% else %}
+              {{ not (now_t >= s and now_t < e) }}
+            {% endif %}
           {% endif %}
       # 冷却期判断
       - condition: template
@@ -709,6 +718,23 @@ automation:
       - condition: state
         entity_id: binary_sensor.door_lock_recording_mount_error
         state: "on"
+      # 免打扰时段判断（支持跨午夜）
+      - condition: template
+        value_template: >-
+          {% if not is_state('input_boolean.door_lock_watchdog_quiet_enabled', 'on') %}
+            true
+          {% else %}
+            {% set now_t = now().strftime('%H:%M:%S') %}
+            {% set s = states('input_datetime.door_lock_watchdog_quiet_start') %}
+            {% set e = states('input_datetime.door_lock_watchdog_quiet_end') %}
+            {% if s in ['unknown', 'unavailable', ''] or e in ['unknown', 'unavailable', ''] %}
+              true
+            {% elif s > e %}
+              {{ not (now_t >= s or now_t < e) }}
+            {% else %}
+              {{ not (now_t >= s and now_t < e) }}
+            {% endif %}
+          {% endif %}
       - condition: template
         value_template: >-
           {% set last = state_attr('input_datetime.door_lock_last_notified', 'timestamp') | float(0) %}
@@ -791,7 +817,7 @@ automation:
               body: "已检测到新门锁录像（{{ last_file }}），监控恢复正常。"
               bark_level: "active"
 
-  # 5.4 实时自动化 / 脚本报错捕获（秒级推送并联动前端横幅）
+  # 5.4 实时自动化 / 脚本报错捕获（防自激、过滤断网轮询噪音、遵守免打扰时段）
   - id: door_lock_watchdog_log_error
     alias: 门锁监控 - 自动化报错实时推送
     mode: queued
@@ -810,29 +836,65 @@ automation:
         state: "on"
       - condition: template
         value_template: >-
-          {% set text = (trigger.event.data.message | join(' ') ~ ' ' ~ trigger.event.data.name) | lower %}
-          {% set raw_kw = states('input_text.door_lock_error_keywords') %}
-          {% if raw_kw in ['', 'unknown', 'unavailable'] %}
-            {% set raw_kw = 'door_lock,video_doorbell,save_video,gallery_card,门锁' %}
-          {% endif %}
-          {% set ns = namespace(matched=false) %}
-          {% for kw in raw_kw.split(',') %}
-            {% set k = kw | trim | lower %}
-            {% if k and k in text %}
-              {% set ns.matched = true %}
+          {% set logger_name = (trigger.event.data.name | default('')) | lower %}
+          {% set raw_msg = trigger.event.data.message | join(' ') %}
+          {% set msg_low = raw_msg | lower %}
+          {% set text = msg_low ~ ' ' ~ logger_name %}
+          {% if 'door_lock_send_notification' in text
+             or 'door_lock_watchdog' in text
+             or 'door_lock_bark_notify' in text
+             or 'door_lock_pushplus_notify' in text
+             or 'door_lock_webhook_notify' in text
+             or '门锁监控' in raw_msg
+             or 'rest_command' in logger_name
+             or logger_name == 'homeassistant.helpers.entity'
+             or 'timeout while contacting dns servers' in msg_low
+             or 'could not contact dns servers' in msg_low
+             or 'file "/config/custom_components/pyscript/' in msg_low %}
+            false
+          {% else %}
+            {% set raw_kw = states('input_text.door_lock_error_keywords') %}
+            {% if raw_kw in ['', 'unknown', 'unavailable'] %}
+              {% set raw_kw = 'door_lock,video_doorbell,save_video,gallery_card,门锁' %}
             {% endif %}
-          {% endfor %}
-          {{ ns.matched }}
+            {% set ns = namespace(matched=false) %}
+            {% for kw in raw_kw.split(',') %}
+              {% set k = kw | trim | lower %}
+              {% if k and k in text %}
+                {% set ns.matched = true %}
+              {% endif %}
+            {% endfor %}
+            {{ ns.matched }}
+          {% endif %}
     action:
       - variables:
           summary: "{{ (trigger.event.data.message | join(' '))[:200] }}"
+          in_quiet_hours: >-
+            {% if not is_state('input_boolean.door_lock_watchdog_quiet_enabled', 'on') %}
+              false
+            {% else %}
+              {% set now_t = now().strftime('%H:%M:%S') %}
+              {% set s = states('input_datetime.door_lock_watchdog_quiet_start') %}
+              {% set e = states('input_datetime.door_lock_watchdog_quiet_end') %}
+              {% if s in ['unknown', 'unavailable', ''] or e in ['unknown', 'unavailable', ''] %}
+                false
+              {% elif s > e %}
+                {{ now_t >= s or now_t < e }}
+              {% else %}
+                {{ now_t >= s and now_t < e }}
+              {% endif %}
+            {% endif %}
       - service: input_text.set_value
         target:
           entity_id: input_text.door_lock_last_error
         data:
           value: "{{ now().strftime('%m-%d %H:%M') }} {{ summary[:230] }}"
-      - service: script.door_lock_send_notification
-        data:
-          notification_id: door_lock_watchdog_error
-          title: "🚨 门锁录像自动化报错"
-          body: "{{ summary }}"
+      - if:
+          - condition: template
+            value_template: "{{ not in_quiet_hours }}"
+        then:
+          - service: script.door_lock_send_notification
+            data:
+              notification_id: door_lock_watchdog_error
+              title: "🚨 门锁录像自动化报错"
+              body: "{{ summary }}"
