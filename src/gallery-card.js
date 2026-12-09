@@ -116,6 +116,9 @@ class GalleryCard extends LitElement {
     ].join(" ");
     // The info bar lives in the timeline column so it never covers the picture; without a timeline it sits under the preview.
     const infoBarInStage = this.config.menu_alignment === "hidden";
+    const sourceErrors = this.errors.length ? html`<div class="error-list" role="status">
+      ${this.errors.map(error => html`<hui-warning>${error}</hui-warning>`)}
+    </div>` : html``;
 
     return html`
       <ha-card class="menu-${this.config.menu_alignment} ${heightClass}" style="${cardStyle}">
@@ -123,14 +126,13 @@ class GalleryCard extends LitElement {
           ${this._renderStage(currentResource)}
           ${infoBarInStage ? this._renderInfoBar(currentResource) : html``}
           ${infoBarInStage ? this._renderWatchdogBanner() : html``}
+          ${infoBarInStage ? sourceErrors : html``}
         </section>
         <aside class="timeline">
           ${infoBarInStage ? html`` : this._renderInfoBar(currentResource)}
           ${infoBarInStage ? html`` : this._renderWatchdogBanner()}
           ${this._renderDateChips()}
-          ${this.errors.length > 0 ? html`<div class="error-list" role="status">
-            ${this.errors.map(error => html`<hui-warning>${error}</hui-warning>`)}
-          </div>` : html``}
+          ${infoBarInStage ? html`` : sourceErrors}
           <div class="resource-menu ${this._isTimelineGrouped(resources) ? "grouped" : ""}">
             ${this._isLoading ? this._renderMenuLoadingState() : resources.length === 0 ? html`<div class="menu-empty">${this._isDateFiltered ? "这一天没有记录" : "暂无媒体"}</div>` : this._renderTimelineItems(resources)}
             ${!this._isLoading && this._itemsToShow < resources.length ?
@@ -1479,6 +1481,7 @@ class GalleryCard extends LitElement {
     if (!hass || !this.config) return;
 
     const loadToken = ++this._loadToken;
+    const skippedFolders = new Set();
 
     this._isLoading = true;
 
@@ -1540,7 +1543,7 @@ class GalleryCard extends LitElement {
             message: "Invalid media source"
           }));
         } else if (entityId.substring(0, 15).toLowerCase() === "media-source://") {
-          entityCommands.push(this._loadMediaResource(hass, entityId, maximumFiles, folderFormat, fileNameFormat, fileNameDateBegins, captionFormat, recursive, reverseSort, includeVideo, includeImages, filterForDate));
+          entityCommands.push(this._loadMediaResource(hass, entityId, maximumFiles, folderFormat, fileNameFormat, fileNameDateBegins, captionFormat, recursive, reverseSort, includeVideo, includeImages, filterForDate, skippedFolders));
         } else {
           const entityState = hass.states[entityId];
 
@@ -1631,7 +1634,16 @@ class GalleryCard extends LitElement {
 
       const loadErrors = resources.filter(result => result.error).flat(Number.POSITIVE_INFINITY);
 
-      this.errors = loadErrors.map(error => error.message + " " + error.entity);
+      const messages = loadErrors.map(error => error.message + " " + error.entity);
+
+      if (skippedFolders.size) {
+        const names = [...skippedFolders].slice(0, 3).map(id =>
+          id.split(/[?#]/, 1)[0].replace(/\/+$/, "").split("/").pop() || "未命名目录");
+
+        messages.push("未能读取 " + skippedFolders.size + " 个媒体目录：" + names.join("、") +
+          (skippedFolders.size > names.length ? "等" : "") + "。请检查媒体源后刷新。");
+      }
+      this.errors = messages;
       for (const error of loadErrors) {
         // system_log.write is admin-only; a rejection for other users must not surface as an unhandled error.
         Promise.resolve(hass.callService("system_log", "write", {
@@ -1668,8 +1680,22 @@ class GalleryCard extends LitElement {
     this._hasKeyNavigationListener = false;
   }
 
-  async _loadMediaResource(hass, contentId, maximumFiles, folderFormat, fileNameFormat, fileNameDateBegins, captionFormat, recursive, reverseSort, includeVideo, includeImages, filterForDate) {
+  async _loadMediaResource(hass, contentId, maximumFiles, folderFormat, fileNameFormat, fileNameDateBegins, captionFormat, recursive, reverseSort, includeVideo, includeImages, filterForDate, skippedFolders) {
     let mediaPath = contentId;
+    const basePath = contentId.replace(/\/+$/, "");
+    const browse = async id => {
+      try {
+        const dir = await this._fetchMediaContents(hass, id);
+
+        if (!Array.isArray(dir?.children)) throw new Error("媒体目录未返回文件清单");
+        return dir;
+      } catch (error) {
+        // A failed root is a source error. For a missing child, keep its siblings and report a partial listing.
+        if (!id || id.replace(/\/+$/, "") === basePath) throw error;
+        skippedFolders?.add(id);
+        return { media_class: "directory", media_content_id: id, children: [] };
+      }
+    };
 
     try {
       let values = [];
@@ -1678,8 +1704,7 @@ class GalleryCard extends LitElement {
       const browseLimit = needsExactDateFilter ? undefined : maximumFiles;
 
       if (recursive && !filterForDate && folderFormat && reverseSort && Number.isFinite(maximumFiles)) {
-        const basePath = contentId.replace(/\/+$/, "");
-        const rootDirectory = await this._fetchMediaContents(hass, basePath);
+        const rootDirectory = await browse(basePath);
         const rootChildren = rootDirectory?.children || [];
         const rootFiles = rootChildren
           .filter(child => this._shouldIncludeMediaItem(this, child, false, includeVideo, includeImages, false, false))
@@ -1710,7 +1735,7 @@ class GalleryCard extends LitElement {
         for (const { child, timestamp } of dateFolders) {
           if (stopBefore !== null && timestamp < stopBefore) break;
           mediaPath = child.media_content_id;
-          values = merge(await this._topMediaInFolder(hass, child, maximumFiles, includeVideo, includeImages));
+          values = merge(await this._topMediaInFolder(browse, child, maximumFiles, includeVideo, includeImages));
           if (stopBefore === null && values.length === maximumFiles) {
             let boundary = timestamp;
 
@@ -1730,10 +1755,10 @@ class GalleryCard extends LitElement {
         for (const child of folders) {
           if (dated.has(child.media_content_id)) continue;
           mediaPath = child.media_content_id;
-          values = merge(await this._topMediaInFolder(hass, child, maximumFiles, includeVideo, includeImages));
+          values = merge(await this._topMediaInFolder(browse, child, maximumFiles, includeVideo, includeImages));
         }
       } else
-        values = await this._loadMedia(this, hass, mediaPath, browseLimit, recursive, reverseSort, includeVideo, includeImages, filterForDate, includeAdjacentDateFolders);
+        values = await this._loadMedia(this, browse, mediaPath, browseLimit, recursive, reverseSort, includeVideo, includeImages, filterForDate, includeAdjacentDateFolders);
 
       let resources = [];
 
@@ -1762,7 +1787,7 @@ class GalleryCard extends LitElement {
     }
   }
 
-  async _topMediaInFolder(hass, root, limit, includeVideo, includeImages) {
+  async _topMediaInFolder(browse, root, limit, includeVideo, includeImages) {
     const waiting = [];
     const seen = new Set();
     const enqueue = dir => {
@@ -1780,7 +1805,7 @@ class GalleryCard extends LitElement {
       // Directory names are not file order. Examine each branch, with bounded requests
       // and at most limit retained winners between listings.
       const directories = await Promise.all(waiting.splice(-4).map(dir => Array.isArray(dir.children) ?
-        dir : this._fetchMediaContents(hass, dir.media_content_id)));
+        dir : browse(dir.media_content_id)));
 
       for (const dir of directories) {
         const files = [];
@@ -1796,7 +1821,7 @@ class GalleryCard extends LitElement {
     return best.map(row => ({ ...row, pending_authentication: true }));
   }
 
-  async _loadMedia(reference, hass, contentId, maximumFiles, recursive, reverseSort, includeVideo, includeImages, filterForDate, includeAdjacentDateFolders) {
+  async _loadMedia(reference, browse, contentId, maximumFiles, recursive, reverseSort, includeVideo, includeImages, filterForDate, includeAdjacentDateFolders) {
     const mediaItem = {
       media_class: "directory",
       media_content_id: contentId
@@ -1808,8 +1833,8 @@ class GalleryCard extends LitElement {
 
     const hasFiniteLimit = Number.isFinite(maximumFiles) && maximumFiles > 0;
     const values = recursive && hasFiniteLimit ?
-      await this._fetchMediaLimited(reference, hass, mediaItem, maximumFiles, reverseSort, includeVideo, includeImages, filterForDate, includeAdjacentDateFolders) :
-      await Promise.all(this._fetchMedia(reference, hass, mediaItem, recursive, includeVideo, includeImages, filterForDate, includeAdjacentDateFolders));
+      await this._fetchMediaLimited(reference, browse, mediaItem, maximumFiles, reverseSort, includeVideo, includeImages, filterForDate, includeAdjacentDateFolders) :
+      await Promise.all(this._fetchMedia(reference, browse, mediaItem, recursive, includeVideo, includeImages, filterForDate, includeAdjacentDateFolders));
     const mediaItems = values
       .flat(Number.POSITIVE_INFINITY)
       .filter(item => item !== undefined)
@@ -1828,7 +1853,7 @@ class GalleryCard extends LitElement {
     }));
   }
 
-  _fetchMedia(reference, hass, mediaItem, recursive, includeVideo, includeImages, filterForDate, includeAdjacentDateFolders) {
+  _fetchMedia(reference, browse, mediaItem, recursive, includeVideo, includeImages, filterForDate, includeAdjacentDateFolders) {
     const commands = [];
 
     if (mediaItem.media_class === "directory") {
@@ -1839,14 +1864,14 @@ class GalleryCard extends LitElement {
               return this._shouldIncludeMediaItem(reference, mediaItem, recursive, includeVideo, includeImages, filterForDate, includeAdjacentDateFolders);
             })
             .map(mediaItem => {
-              return Promise.all(reference._fetchMedia(reference, hass, mediaItem, recursive, includeVideo, includeImages, filterForDate, includeAdjacentDateFolders));
+              return Promise.all(reference._fetchMedia(reference, browse, mediaItem, recursive, includeVideo, includeImages, filterForDate, includeAdjacentDateFolders));
             }));
       }
       else {
         commands.push(
-          reference._fetchMediaContents(hass, mediaItem.media_content_id)
+          browse(mediaItem.media_content_id)
             .then(mediaItem => {
-              return Promise.all(reference._fetchMedia(reference, hass, mediaItem, recursive, includeVideo, includeImages, filterForDate, includeAdjacentDateFolders));
+              return Promise.all(reference._fetchMedia(reference, browse, mediaItem, recursive, includeVideo, includeImages, filterForDate, includeAdjacentDateFolders));
             })
         );
       }
@@ -1859,7 +1884,7 @@ class GalleryCard extends LitElement {
     return commands;
   }
 
-  async _fetchMediaLimited(reference, hass, mediaItem, maximumFiles, reverseSort, includeVideo, includeImages, filterForDate, includeAdjacentDateFolders) {
+  async _fetchMediaLimited(reference, browse, mediaItem, maximumFiles, reverseSort, includeVideo, includeImages, filterForDate, includeAdjacentDateFolders) {
     const collectedItems = [];
     const sortDirection = reverseSort ? -1 : 1;
 
@@ -1871,7 +1896,7 @@ class GalleryCard extends LitElement {
         return;
       }
 
-      const directory = item.children ? item : await this._fetchMediaContents(hass, item.media_content_id);
+      const directory = item.children ? item : await browse(item.media_content_id);
       const children = [...(directory.children || [])]
         .filter(child => this._shouldIncludeMediaItem(reference, child, true, includeVideo, includeImages, filterForDate, includeAdjacentDateFolders))
         .sort((a, b) => this._compareTitles(a, b) * sortDirection);
@@ -3050,6 +3075,8 @@ class GalleryCard extends LitElement {
         pointer-events: none;
       }
       .error-list {
+        background: var(--gallery-surface);
+        overflow-wrap: anywhere;
         flex: none;
         max-height: 112px;
         padding: 8px 12px;

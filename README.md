@@ -248,6 +248,7 @@ See [`docs/ha-watchdog-package.yaml`](docs/ha-watchdog-package.yaml) for a ready
 ## Notes
 
 - `media-source://` items need `resolve_media` URLs. The card resolves the main preview first, then resolves thumbnails only when they enter the scroll viewport or are selected.
+- If a child directory is unavailable, the card still shows recordings from readable folders and names the skipped directories. Refresh after the media source recovers.
 - For descending date-folder sources, the latest dated candidates compete with root-level fallback files before the display limit is applied. At the dated-folder cutoff, it also checks the preceding `date_search_adjacent_days` days (default: 1), so an after-midnight file in yesterday’s folder still competes. Non-date branches are checked by filename, not directory traversal order. If folder dates may be wrong by more than the configured window, set `parsed_date_sort: true` with an appropriate `file_name_format` for a full comparison. Parsed-date and random ordering collect candidates before applying per-source or total limits; on a large library these modes may browse more metadata.
 - If a recorder stores after-midnight files in the previous day's folder, the default adjacent-folder search still assigns them to the date parsed from their filenames.
 - The manual reload action clears both directory and temporary URL caches.

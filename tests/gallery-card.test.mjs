@@ -417,3 +417,37 @@ test("a nested directory name cannot displace a newer filename in another branch
     true, true, true, true, false);
   assert.deepEqual(rows.map(row => row.mediaContentId), [recent]);
 });
+
+for (const mode of [
+  { name: "date-folder top-N", options: { folder_format: "YYYYMMDD", maximum_files: 4 } },
+  { name: "limited recursive browse", options: { maximum_files: 10 } },
+  { name: "full recursive browse", options: { parsed_date_sort: true, maximum_files: 4 } }
+]) {
+  test(mode.name + ": an unreadable folder does not hide healthy siblings; a later refresh clears the warning", async t => {
+    const { c, hass, directories, add } = fixture(t, {
+      entities: [{ path: base, recursive: true }], file_name_format: "YYYYMMDDHHmmss", ...mode.options
+    });
+    const dated = add(base, "20241209", "directory");
+    const datedFile = add(dated, "20241209210000.mp4", "video");
+    const broken = add(base, "offline-camera", "directory");
+    const group = add(base, "camera", "directory");
+    const healthy = add(group, "reachable", "directory");
+    const siblingFile = add(healthy, "20241209120000.jpg");
+    const nested = add(group, "offline-archive", "directory");
+    directories.delete(broken);
+    directories.delete(nested);
+    c._fetchMediaContents = (_, id) => hass.callWS({ type: "media_source/browse_media", media_content_id: id });
+    await c._loadResources(hass);
+    assert.deepEqual(new Set(c.resources.map(r => r.mediaContentId)), new Set([datedFile, siblingFile]));
+    assert.equal(c.errors.length, 1, "one warning for incomplete results");
+    assert.match(c.errors[0], /offline-camera/);
+    assert.match(c.errors[0], /offline-archive/);
+
+    directories.set(broken, []);
+    directories.set(nested, []);
+    const restored = add(nested, "20241209223000.jpg");
+    await c._loadResources(hass);
+    assert.deepEqual(c.errors, []);
+    assert.deepEqual(new Set(c.resources.map(r => r.mediaContentId)), new Set([restored, datedFile, siblingFile]));
+  });
+}

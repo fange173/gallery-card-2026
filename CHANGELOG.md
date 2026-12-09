@@ -2,6 +2,7 @@
 
 ### Improvements
 
+* Keep healthy media visible when a sibling directory cannot be read, and clear the partial-results warning on recovery.
 * Restore mount-error banners and rank dated recordings alongside root-level fallback uploads before limiting the gallery.
 * Keep per-file upload receipts, retry only outstanding items, and require manual reconciliation when a response is inconclusive.
 
