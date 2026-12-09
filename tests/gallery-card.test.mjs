@@ -451,3 +451,224 @@ for (const mode of [
     assert.deepEqual(new Set(c.resources.map(r => r.mediaContentId)), new Set([restored, datedFile, siblingFile]));
   });
 }
+
+for (const reverse of [false, true]) {
+  test("普通目录按文件而非分组名截取 " + (reverse ? "倒序" : "正序"), async t => {
+    const { c, hass, add } = fixture(t, { entities: [{ path: base, recursive: true }], maximum_files: 1, reverse_sort: reverse });
+    const front = add(base, "a-camera", "directory");
+    const rear = add(base, "z-camera", "directory");
+    const recent = add(front, "20241209235500.mp4", "video");
+    const old = add(rear, "20241209070100.mp4", "video");
+    c._fetchMediaContents = (_, id) => hass.callWS({type:"media_source/browse_media",media_content_id:id});
+    await c._loadResources(hass);
+    assert.deepEqual(c.resources.map(row => row.mediaContentId), [reverse ? recent : old]);
+  });
+}
+
+test("全局文件名上限跨来源，传感器按可展示文件排序后再截取", async t => {
+  const { c, hass } = fixture(t, {entities:["sensor.one", "sensor.two"], maximum_files:1, maximum_files_per_entity:false});
+  hass.states['sensor.one'] = {attributes:{file_list:['/local/20241208080000.jpg']}};
+  hass.states['sensor.two'] = {attributes:{file_list:['/local/20241210080000.jpg','/local/20241207080000.jpg','/unmapped/ignore.jpg']}};
+  await c._loadResources(hass);
+  assert.deepEqual(c.resources.map(row=>row.name), ['20241210080000']);
+  c.config.reverse_sort = false;
+  await c._loadResources(hass);
+  assert.deepEqual(c.resources.map(row=>row.name), ['20241207080000']);
+});
+
+test("不明确的2xx响应保留已尝试路径，不能自动重发", async t => {
+  const { c, responses, sent } = fixture(t);
+  c._addUploadFiles([file('receipt.jpg')]);
+  for (const [status,type,body] of [[200,'text/plain','upstream unavailable'], [200,'application/json','null'],
+    [200,'application/json','{}'],[200,'application/json','{"message":"queued"}'],
+    [206,'application/json','{"success":true}'],[200,'application/json','{"media_content_id":"invalid"}']]) {
+    responses.push({status,type,body});
+    await c._startUpload();
+    assert.equal(c._uploadState.items[0].status,'unknown');
+    assert.equal(c._uploadState.items[0].target.name,'20241209120000.jpg');
+    const count = sent.length;
+    await c._startUpload();
+    assert.equal(sent.length, count);
+    c._resolveUploadUncertainty(0,false);
+  }
+});
+
+test("切换账号或者关闭删除功能时，旧的确认框不再有效", async t => {
+  const {c,hass} = fixture(t);
+  const row = {name:'clip',extension:'mp4',mediaContentId:base+'/clip.mp4'};
+  c.resources=[row]; c.currentResourceIndex=0;
+  c._openDeleteConfirm(row);
+  const other = {...hass,user:{id:'sample-other',is_admin:true}};
+  Object.getOwnPropertyDescriptor(proto,'hass').set.call(c,other);
+  assert.equal(c._deleteTarget,null);
+  c.resources=[row]; c._openDeleteConfirm(row);
+  c.setConfig({entity:'sensor.fixture',upload:{enabled:true,allow_delete:false,target_path:base}});
+  assert.equal(c._deleteTarget,null);
+});
+
+test("目录重读失败不撤销回执，给出可执行的刷新提示", async t => {
+  const {c,hass,responses,sent}=fixture(t,{entities:[{path:base,recursive:true}]});
+  c._fetchMediaContents=async()=>{throw Error('样例源暂不可读');};
+  responses.push({savedAs:'stored.jpg'});
+  c._addUploadFiles([file('ok.jpg')]);
+  await c._startUpload();
+  assert.equal(c._uploadState.items[0].status,'done');
+  assert.match(c._uploadState.notice,/刷新失败|未能完整读取/);
+  await c._startUpload(); assert.equal(sent.length,1);
+  assert.ok(hass.user);
+});
+
+test("删除回执丢失只读核对，目录仍有同名项时绝不自动再删", async t => {
+  const { c, hass, directories, add } = fixture(t, { entities: [{path:base,recursive:true}], maximum_files:1 });
+  const old = add(base, "20241208010000.jpg");
+  const selected = add(base, "20241209010000.jpg");
+  const browse = hass.callWS.bind(hass);
+  let deletes = 0, reads = 0, invalid = false;
+  hass.callWS = async req => {
+    if (req.type === "media_source/local_source/remove") { deletes++; throw Error("模拟连接中断"); }
+    reads++;
+    const listing = await browse(req);
+    return invalid ? {...listing,media_content_id:base+"/unrelated"} : {...listing,media_content_id:base+"/."};
+  };
+  c._fetchMediaContents = (_,id) => hass.callWS({type:"media_source/browse_media",media_content_id:id});
+  await c._loadResources(hass);
+  c._openDeleteConfirm(c.resources[0]);
+  await c._confirmDelete(); await c._confirmDelete();
+  assert.equal(deletes,1); assert.ok(c._deleteNeedsCheck);
+  invalid=true; await c._checkDeleteTarget();
+  assert.match(c._deleteError,/尚无法核对/); assert.equal(c.resources[0].mediaContentId, selected);
+  invalid=false; await c._checkDeleteTarget();
+  assert.match(c._deleteError,/仍列有同名/);
+  directories.set(base,directories.get(base).filter(row=>row.media_content_id!==selected));
+  await c._checkDeleteTarget();
+  assert.equal(c._deleteTarget,null); assert.equal(deletes,1); assert.ok(reads>=4);
+  assert.deepEqual(c.resources.map(r=>r.mediaContentId),[old]);
+  assert.match(c._deleteNotice,/未重发/);
+});
+
+test("确认删除成功会补回限量窗口的下一项；过期清单不发送删除", async t => {
+  const {c,hass,directories,add}=fixture(t,{entities:[{path:base,recursive:true}],maximum_files:1});
+  const next=add(base,"a.jpg"); const removed=add(base,"z.jpg"); const browse=hass.callWS.bind(hass);
+  let removes=0; hass.callWS=async req=>{
+    if(req.type!=="media_source/local_source/remove")return browse(req);
+    removes++; directories.set(base,directories.get(base).filter(x=>x.media_content_id!==req.media_content_id));
+  };
+  c._fetchMediaContents=(_,id)=>hass.callWS({type:"media_source/browse_media",media_content_id:id});
+  await c._loadResources(hass); c._openDeleteConfirm(c.resources[0]); await c._loadResources(hass);
+  await c._confirmDelete(); assert.equal(removes,0); assert.equal(c._deleteTarget,null);
+  assert.equal(c.resources[0].mediaContentId,removed);
+  c._openDeleteConfirm(c.resources[0]); await c._confirmDelete();
+  assert.equal(removes,1); assert.equal(c.resources[0].mediaContentId,next); assert.match(c._deleteNotice,/已确认/);
+});
+
+test("旧会话的迟到删除回执、签名地址都不能改变新会话", async t => {
+  const {c,hass}=fixture(t); const old=defer(), current=defer(), rm=defer();
+  c._mediaResolveInflight=new Map(); c._queuedResolveIds=new Map();
+  const row={mediaContentId:base+"/one.jpg",name:"one",extension:"jpg"};
+  c.resources=[row]; c.currentResourceIndex=0;
+  c._fetchMediaItem=(who)=>who.user.id===hass.user.id?old.promise:current.promise;
+  const oldURL=c._fetchMediaItemWithCache(hass,row.mediaContentId);
+  hass.callWS=()=>rm.promise;
+  c._openDeleteConfirm(row); const deletion=c._confirmDelete();
+  const replacement={...hass,user:{id:"sample-next",is_admin:true}};
+  Object.getOwnPropertyDescriptor(proto,"hass").set.call(c,replacement);
+  const pendingURL=c._fetchMediaItemWithCache(replacement,row.mediaContentId);
+  old.resolve({url:"old-fixture.jpg"}); await oldURL;
+  assert.ok(c._mediaResolveInflight.has(row.mediaContentId)); assert.equal(c._mediaResolveCache.has(row.mediaContentId),false);
+  current.resolve({url:"current-fixture.jpg"}); await pendingURL;
+  await Promise.resolve(); c.resources=[row];
+  rm.resolve(); await deletion;
+  assert.deepEqual(c.resources,[row]); assert.equal(c._deleteNotice,"");
+  assert.equal(c._mediaResolveCache.get(row.mediaContentId).url,"current-fixture.jpg");
+});
+
+test("文件传感器变化时自动更新并保留选中项，不为同内容的状态广播重载", async t => {
+  const {c,hass}=fixture(t);const id="sensor.fixture";
+  hass.states[id]={attributes:{file_list:["/local/z.jpg","/local/b.jpg"]}};
+  await c._loadResources(hass); c.currentResourceIndex=1;
+  const set=Object.getOwnPropertyDescriptor(proto,"hass").set;let work,loads=0;
+  const load=c._loadResources.bind(c); c._loadResources=(...args)=>{loads++;return work=load(...args);};
+  const changed={...hass,states:{[id]:{attributes:{fileList:["/local/zz.jpg","/local/z.jpg","/local/b.jpg"]}}}};
+  set.call(c,changed);await work;
+  assert.equal(loads,1);assert.equal(c.resources.length,3);assert.equal(c._currentResource().name,"b");
+  set.call(c,{...changed,states:{[id]:{attributes:{fileList:[...changed.states[id].attributes.fileList]}}}});
+  assert.equal(loads,1);
+});
+
+test("暂停幻灯片后视频结束也不跳项，全屏不误用后台预览的结束事件", t => {
+  const {c}=fixture(t,{slideshow_timer:3,slideshow_video_end:true});c._uploadState.open=false;
+  let steps=0; c._selectResource=()=>steps++;
+  c._slideshowRunning=false; c._videoHasEnded(); assert.equal(steps,0);
+  c._slideshowRunning=true; c._isModalOpen=true;
+  c._videoHasEnded({target:{closest:()=>null}}); assert.equal(steps,0);
+  c._videoHasEnded({target:{closest:()=>({})}}); assert.equal(steps,1);
+});
+
+test("录像超时尊重后端off，不把新图片当作新录像，忽略本次后端告警直到恢复", t => {
+  const id="binary_sensor.stale"; const {c,hass}=fixture(t,{watchdog:{enabled:true,stale_entity:id,timeout_hours:24}});
+  const old=Date.now()-48*3600000;
+  c.resources=[{date:new Date(old),mediaType:"video"},{date:new Date(),mediaType:"image"}];
+  const set=Object.getOwnPropertyDescriptor(proto,"hass").set;
+  const update=value=>set.call(c,{...hass,states:{...hass.states,[id]:{state:value}}});
+  update("off"); assert.equal(c._getWatchdogAlert(),null);
+  update("unavailable"); assert.match(c._getWatchdogAlert().key,/^stale:local/);
+  update("on"); c._dismissWatchdogAlert(c._getWatchdogAlert());
+  c.resources[0].date=new Date(old-3600000); assert.equal(c._getWatchdogAlert(),null);
+  update("off");update("on");assert.equal(c._getWatchdogAlert().key,"stale:entity");
+});
+
+test("清除HA错误失败时保留告警，重试成功后同文案的新事件仍可显示", async t => {
+  const id="input_text.fixture_error"; const {c,hass}=fixture(t,{watchdog:{enabled:true,error_entity:id}});
+  hass.states[id]={state:"合成错误"}; const calls=[];
+  hass.callService=async(domain)=>{calls.push(domain);throw Error("暂不可用");};
+  await c._dismissWatchdogAlert(c._getWatchdogAlert());
+  assert.match(c._watchdogClear.error,/未确认清除/);
+  assert.equal(c._getWatchdogAlert().key,"err:合成错误"); assert.deepEqual(calls,["input_text"]);
+  hass.callService=async(domain)=>{calls.push(domain);};
+  await c._dismissWatchdogAlert(c._getWatchdogAlert());
+  assert.equal(c._getWatchdogAlert(),null);
+  const set=Object.getOwnPropertyDescriptor(proto,"hass").set;
+  set.call(c,{...hass,states:{...hass.states,[id]:{state:""}}});set.call(c,hass);
+  assert.equal(c._getWatchdogAlert().key,"err:合成错误");assert.deepEqual(calls,["input_text","input_text","persistent_notification"]);
+});
+
+test("未核对便关闭清单时，重新打开同一路径仍只允许读目录", async t => {
+  const { c, hass, add } = fixture(t);
+  const id = add(base, "same.jpg"), row = { name:"same", extension:"jpg", mediaContentId:id };
+  c.resources = [row]; c.currentResourceIndex = 0;
+  let removes = 0, reads = 0;
+  const listing = hass.callWS.bind(hass);
+  hass.callWS = async req => {
+    if (req.type === "media_source/local_source/remove") { removes++; throw Error("模拟回执丢失"); }
+    reads++; return listing(req);
+  };
+  c._openDeleteConfirm(row); await c._confirmDelete(); c._closeDeleteConfirm();
+  c._openDeleteConfirm(row); assert.equal(c._deleteNeedsCheck, true);
+  await c._confirmDelete(); assert.equal(removes, 1);
+  await c._checkDeleteTarget(); assert.equal(reads, 1); assert.match(c._deleteError, /同名/);
+  await c._confirmDelete(); assert.equal(removes, 1);
+  c._closeDeleteConfirm(); c._openDeleteConfirm(row);
+  assert.equal(c._deleteNeedsCheck, false); assert.match(c._deleteError,/同名/);
+  c._closeDeleteConfirm(); assert.equal(removes, 1);
+});
+
+test("切换来源后，已过期的目录读取不会继续枚举子目录", async t => {
+  const {c,hass,add} = fixture(t, {entities: [{path:base,recursive:true}]});
+  const group = add(base,"sample-folder","directory"); add(group,"one.jpg");
+  const response = await hass.callWS({type:"media_source/browse_media",media_content_id:base});
+  const waiting = defer(); const visits = [];
+  c._fetchMediaContents = (_,id) => {visits.push(id); return waiting.promise;};
+  const old = c._loadResources(hass);
+  c.config.entities = ["sensor.fixture"];
+  await c._loadResources(hass); waiting.resolve(response); await old;
+  assert.equal(visits.length,1); assert.deepEqual(c.resources,[]);
+});
+
+test("隐藏时间线不创建缩略图；日期筛选始终只呈现一组", t => {
+  const {c}=fixture(t,{menu_alignment:"hidden",enable_date_search:true});
+  c.resources=[{name:"sample",url:"/local/sample.jpg",extension:"jpg"}];
+  c.currentResourceIndex=0; c.errors=[]; let dates=0, timelines=0;
+  c._renderDateChips=()=>{dates++;}; c._renderTimelineItems=()=>{timelines++;};
+  c.render(); assert.deepEqual([dates,timelines],[1,0]);
+  c.config.menu_alignment="right"; c.render(); assert.deepEqual([dates,timelines],[2,1]);
+});

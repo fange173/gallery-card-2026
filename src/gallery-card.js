@@ -6,7 +6,6 @@ import customParseFormat from "dayjs/plugin/customParseFormat";
 import relativeTime from "dayjs/plugin/relativeTime";
 import {
   computeQueuePreview,
-  confirmedTarget,
   ensureTargetDirectory,
   inferDateFromFile,
   isUploadPending,
@@ -17,6 +16,7 @@ import {
 
 const GalleryCardVersion = "2026.0.1";
 const ValidMenuAlignments = new Set(["responsive", "right", "left", "bottom", "top", "hidden"]);
+const sessionKey = hass => JSON.stringify([hass?.user?.id ?? null, Boolean(hass?.user?.is_admin)]);
 const WeekdayNames = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
 
 dayjs.extend(customParseFormat);
@@ -43,7 +43,10 @@ class GalleryCard extends LitElement {
       _deleteTarget: { type: Object },
       _isDeleting: { type: Boolean },
       _deleteError: { type: String },
+      _deleteNeedsCheck: { type: Boolean },
+      _deleteNotice: { type: String },
       _watchdogDismissedKey: { type: String },
+      _watchdogClear: { type: Object },
       errors: { type: Array }
     };
   }
@@ -95,6 +98,9 @@ class GalleryCard extends LitElement {
     this._deleteTarget = null;
     this._isDeleting = false;
     this._deleteError = "";
+    this._deleteNeedsCheck = false;
+    this._deleteChecks = new Map();
+    this._deleteNotice = "";
     this._watchdogDismissedKey = "";
     this._viewerPointers = new Map();
     this._viewerGesture = undefined;
@@ -116,8 +122,10 @@ class GalleryCard extends LitElement {
     ].join(" ");
     // The info bar lives in the timeline column so it never covers the picture; without a timeline it sits under the preview.
     const infoBarInStage = this.config.menu_alignment === "hidden";
-    const sourceErrors = this.errors.length ? html`<div class="error-list" role="status">
+    const sourceErrors = this.errors.length || this._deleteNotice ? html`<div class="error-list" role="status">
+      ${this._deleteNotice ? html`<div class="operation-note"><span>${this._deleteNotice}</span><button type="button" class="icon-button small" aria-label="关闭操作提示" @click="${() => { this._deleteNotice = ""; }}">×</button></div>` : html`` }
       ${this.errors.map(error => html`<hui-warning>${error}</hui-warning>`)}
+      ${this.errors.length && resources.length && !this.config.show_reload ? html`<button type="button" class="empty-action" @click="${this._reloadResources}">重试读取媒体</button>` : html``}
     </div>` : html``;
 
     return html`
@@ -125,22 +133,23 @@ class GalleryCard extends LitElement {
         <section class="stage">
           ${this._renderStage(currentResource)}
           ${infoBarInStage ? this._renderInfoBar(currentResource) : html``}
+          ${infoBarInStage ? this._renderDateChips() : html``}
           ${infoBarInStage ? this._renderWatchdogBanner() : html``}
           ${infoBarInStage ? sourceErrors : html``}
         </section>
-        <aside class="timeline">
-          ${infoBarInStage ? html`` : this._renderInfoBar(currentResource)}
-          ${infoBarInStage ? html`` : this._renderWatchdogBanner()}
+        ${infoBarInStage ? html`` : html`<aside class="timeline">
+          ${this._renderInfoBar(currentResource)}
+          ${this._renderWatchdogBanner()}
           ${this._renderDateChips()}
-          ${infoBarInStage ? html`` : sourceErrors}
+          ${sourceErrors}
           <div class="resource-menu ${this._isTimelineGrouped(resources) ? "grouped" : ""}">
-            ${this._isLoading ? this._renderMenuLoadingState() : resources.length === 0 ? html`<div class="menu-empty">${this._isDateFiltered ? "这一天没有记录" : "暂无媒体"}</div>` : this._renderTimelineItems(resources)}
+            ${this._isLoading ? this._renderMenuLoadingState() : resources.length === 0 ? html`<div class="menu-empty">${this.errors.length ? "媒体列表暂不可用" : this._isDateFiltered ? "这一天没有记录" : "暂无媒体"}</div>` : this._renderTimelineItems(resources)}
             ${!this._isLoading && this._itemsToShow < resources.length ?
         html`<button type="button" class="load-more" @click="${this._loadMore}">加载更多（还有 ${resources.length - this._itemsToShow} 项）</button>` :
         html``
       }
           </div>
-        </aside>
+        </aside>`}
         ${this._renderViewer(currentResource)}
         ${renderUploadDialog(this)}
         ${this._renderConfirmDialog()}
@@ -150,7 +159,7 @@ class GalleryCard extends LitElement {
 
   _renderStage(resource) {
     const resources = this.resources || [];
-    const errorHint = this.config.show_reload ? "媒体加载失败，请点击刷新后重试" : "媒体加载失败，请检查媒体来源";
+    const errorHint = "未能加载媒体，请检查媒体来源后重试";
     let content;
 
     if (this._isLoading) {
@@ -161,11 +170,11 @@ class GalleryCard extends LitElement {
         ${this._canUpload() ? html`<button type="button" class="empty-action primary" @click="${() => this._openUploadDialog(this.selectedDate)}">补传这一天的录像</button>` : html``}
       </div>`;
 
-      content = this.errors.length > 0 ? this._renderEmptyState(errorHint) :
+      content = this.errors.length > 0 ? this._renderEmptyState(errorHint, html`<button type="button" class="empty-action" @click="${this._reloadResources}">重试读取媒体</button>`) :
         this._isDateFiltered ? this._renderEmptyState("这一天没有记录", dateEmptyActions) :
           this._renderEmptyState("还没有图片或视频", this._canUpload() ? html`<button type="button" class="empty-action primary" @click="${() => this._openUploadDialog()}">补传录像</button>` : undefined);
     } else if (resource.resolveError || this._previewErrorIndex === this.currentResourceIndex) {
-      content = this._renderErrorState(errorHint);
+      content = this._renderErrorState("预览加载失败");
     } else if (resource.pendingAuth) {
       content = this._renderLoadingState("正在加载预览...");
     } else if (resource.isHass) {
@@ -176,10 +185,10 @@ class GalleryCard extends LitElement {
         .fitMode=${"contain"}
       ></hui-image>`;
     } else if (this._isImageResource(resource)) {
-      content = html`<img class="preview-image" @click="${() => this._openViewer()}" @load="${event => this._updateMediaAspect(event.target.naturalWidth, event.target.naturalHeight)}" @error="${() => this._handlePreviewError()}" src="${resource.url}" alt="${resource.caption || resource.name}"/>`;
+      content = html`<img class="preview-image" @click="${() => this._openViewer()}" @load="${event => this._updateMediaAspect(event.target.naturalWidth, event.target.naturalHeight)}" @error="${() => this._handlePreviewError(resource)}" src="${resource.url}" alt="${resource.caption || resource.name}"/>`;
     } else {
-      content = html`<video controls ?loop=${this.config.video_loop} ?autoplay=${this.config.video_autoplay && !this._isModalOpen} .muted=${Boolean(this.config.video_muted)} data-resource-key="${this._getResourceKey(resource)}" src="${resource.url}#t=0.1" @error="${() => this._handlePreviewError()}" @loadedmetadata="${event => this._videoMetadataLoaded(event)}" @canplay="${event => this._startVideo(event)}"
-        @ended="${() => this._videoHasEnded()}" preload="metadata" playsinline webkit-playsinline></video>`;
+      content = html`<video controls ?loop=${this.config.video_loop} ?autoplay=${this.config.video_autoplay && !this._isModalOpen} .muted=${Boolean(this.config.video_muted)} data-resource-key="${this._getResourceKey(resource)}" src="${resource.url}#t=0.1" @error="${() => this._handlePreviewError(resource)}" @loadedmetadata="${event => this._videoMetadataLoaded(event)}" @canplay="${event => this._startVideo(event)}"
+        @ended="${this._videoHasEnded}" preload="metadata" playsinline webkit-playsinline></video>`;
     }
 
     return html`
@@ -407,14 +416,14 @@ class GalleryCard extends LitElement {
 
   _renderViewerMedia(resource) {
     if (resource.pendingAuth) return this._renderLoadingState("正在加载...");
-    if (resource.resolveError) return this._renderErrorState("媒体加载失败");
+    if (resource.resolveError || this._previewErrorIndex === this.currentResourceIndex) return this._renderErrorState("预览加载失败");
     if (resource.isHass) {
       return html`<hui-image class="viewer-media" .hass=${this._hass} .cameraImage=${resource.name} .cameraView=${"auto"} .fitMode=${"contain"}></hui-image>`;
     }
     if (this._isImageResource(resource)) {
-      return html`<img class="viewer-media" src="${resource.url}" alt="${resource.caption || resource.name}" draggable="false">`;
+      return html`<img class="viewer-media" src="${resource.url}" alt="${resource.caption || resource.name}" draggable="false" @error="${() => this._handlePreviewError(resource)}">`;
     }
-    return html`<video class="viewer-media" controls autoplay .muted=${Boolean(this.config.video_muted)} ?loop=${this.config.video_loop} src="${resource.url}" playsinline webkit-playsinline></video>`;
+    return html`<video class="viewer-media" controls autoplay .muted=${Boolean(this.config.video_muted)} ?loop=${this.config.video_loop} src="${resource.url}" @ended="${this._videoHasEnded}" @error="${() => this._handlePreviewError(resource)}" playsinline webkit-playsinline></video>`;
   }
 
   _renderViewerStrip() {
@@ -493,6 +502,7 @@ class GalleryCard extends LitElement {
       <div class="empty-state error-state" role="alert">
         <ha-icon icon="mdi:alert-circle-outline"></ha-icon>
         <div class="empty-label">${label}</div>
+        <button type="button" class="empty-action" @click="${this._retryPreview}">重试预览</button>
       </div>
     `;
   }
@@ -706,6 +716,10 @@ class GalleryCard extends LitElement {
     this._mediaAspect = this._readStoredMediaAspect();
     this._mediaAspectMeasured = false;
     if (previousEntities !== JSON.stringify(entities)) this._clearBrowseCache();
+    this._watchdogClear = null;
+    if (this._deleteTarget) this._discardDeleteConfirm();
+    this._deleteNotice = "";
+    if (!this.config.enable_date_search) { this.selectedDate = null; this._isDateFiltered = false; }
     this._itemsToShow = this.config.items_per_page;
     this._previewErrorIndex = undefined;
 
@@ -744,22 +758,54 @@ class GalleryCard extends LitElement {
       this._cancelActiveUpload();
       this._discardUploadDialog();
     }
-    if (Boolean(previousHass?.user?.is_admin) !== Boolean(hass?.user?.is_admin)) this.requestUpdate();
+    const nextIdentity = sessionKey(hass);
+    if (previousHass && (this._identityKey ?? sessionKey(previousHass)) !== nextIdentity) {
+      ++this._loadToken;
+      this._discardDeleteConfirm();
+      this._deleteChecks?.clear();
+      this._closeViewer();
+      this._clearResolveCache();
+      this._clearBrowseCache();
+      this._videoDurations?.clear();
+      this._watchdogDismissedKey = this._deleteNotice = "";
+      this._watchdogClear = null;
+      this.resources = undefined;
+      this.errors = [];
+      this.currentResourceIndex = 0;
+      this._isLoading = false;
+      this.requestUpdate();
+    }
+    this._identityKey = nextIdentity;
     if (!this.config) return;
-    const mount = this.config.watchdog?.mount_error_entity;
-
+    const { mount_error_entity: mount, stale_entity: stale, error_entity: errorId } = this.config.watchdog || {};
+    const errorText = String(hass?.states?.[errorId]?.state || "").trim();
+    if (this._watchdogDismissedKey?.startsWith("err:") && this._watchdogDismissedKey !== "err:" + errorText) this._watchdogDismissedKey = "";
+    if (this._watchdogDismissedKey === "stale:entity" && hass?.states?.[stale]?.state === "off") this._watchdogDismissedKey = "";
     if (this._watchdogDismissedKey === "mount:error" && mount && hass?.states?.[mount]?.state === "off") {
       this._watchdogDismissedKey = ""; // A later outage is a new incident.
     }
 
     if (this.resources === undefined)
       this._loadResources(hass);
+    else if (this._fileListsChanged(previousHass, hass))
+      this._loadResources(hass, true);
     else if (this._haveWatchedEntitiesChanged(previousHass, hass))
       this.requestUpdate();
   }
 
   get hass() {
     return this._hass;
+  }
+
+  _fileListsChanged(before, after) {
+    const list = entity => entity?.attributes?.file_list ?? entity?.attributes?.fileList;
+    return this.config.entities.some(entry => {
+      const id = typeof entry === "string" ? entry : entry?.path;
+      if (typeof id !== "string" || !id || id.startsWith("media-source://") || before?.states?.[id] === after?.states?.[id]) return false;
+      const a = list(before?.states?.[id]), b = list(after?.states?.[id]);
+      if (a === b || (!Array.isArray(a) && !Array.isArray(b))) return false;
+      return !Array.isArray(a) || !Array.isArray(b) || a.length !== b.length || a.some((v, i) => v !== b[i]);
+    });
   }
 
   _haveWatchedEntitiesChanged(previousHass, hass) {
@@ -780,6 +826,7 @@ class GalleryCard extends LitElement {
     super.disconnectedCallback();
     this.shadowRoot?.querySelector(".resource-viewer video")?.pause();
     this._cancelActiveUpload();
+    this._discardDeleteConfirm();
     this._removeKeyNavigationListener();
     this._clearSlideshowTimer();
     this._closeViewer();
@@ -831,7 +878,7 @@ class GalleryCard extends LitElement {
     this._clearSlideshowTimer();
     if (!this._slideshowRunning) return;
 
-    if (!firstTime && !this._isPreviewVideoPlaying())
+    if (!firstTime && !this._uploadState?.open && !this._deleteTarget && !this._isPreviewVideoPlaying())
       this._selectResource(this.currentResourceIndex + 1, true);
 
     if (this.isConnected && this._hasSlideshowTimer()) {
@@ -854,7 +901,7 @@ class GalleryCard extends LitElement {
   _isPreviewVideoPlaying() {
     if (!this.config.slideshow_video_end) return false;
 
-    const video = this.shadowRoot?.querySelector(".resource-viewer video");
+    const video = this.shadowRoot?.querySelector(this._isModalOpen ? "dialog.viewer video" : ".resource-viewer video");
 
     return Boolean(video && !video.paused && !video.ended);
   }
@@ -867,6 +914,7 @@ class GalleryCard extends LitElement {
   }
 
   _loadMore() {
+    if (!this.resources?.length) return;
     const step = this.config.items_per_page;
 
     this._itemsToShow = Math.min(this._itemsToShow + step, this.resources.length);
@@ -1048,8 +1096,10 @@ class GalleryCard extends LitElement {
       video.muted = true;
   }
 
-  _videoHasEnded() {
-    if (!this.config.slideshow_video_end) return;
+  _videoHasEnded(event) {
+    if (!this.config.slideshow_video_end || this._deleteTarget || this._uploadState?.open ||
+        (this._hasSlideshowTimer() && !this._slideshowRunning)) return;
+    if (event && Boolean(event.target.closest("dialog.viewer")) !== Boolean(this._isModalOpen)) return;
 
     this._selectResource(this.currentResourceIndex + 1, true);
     this._doSlideShow(true);
@@ -1304,8 +1354,15 @@ class GalleryCard extends LitElement {
     layer.style.transform = this._zoom.scale === 1 ? "" : `translate(${this._zoom.x}px, ${this._zoom.y}px) scale(${this._zoom.scale})`;
   }
 
-  _reloadResources() {
+  _clearResolveCache() {
     this._mediaResolveCache.clear();
+    this._mediaResolveInflight?.clear();
+    this._queuedResolveIds?.clear();
+  }
+
+  _reloadResources() {
+    this._deleteNotice = "";
+    this._clearResolveCache();
     this._clearBrowseCache();
     this._previewErrorIndex = undefined;
     this._loadResources(this._hass);
@@ -1317,10 +1374,21 @@ class GalleryCard extends LitElement {
     this._mediaBrowseInflight.clear();
   }
 
-  _handlePreviewError() {
-    const resource = this._currentResource();
+  _retryPreview() {
+    const current = this._currentResource();
+    if (!current) return;
+    this._previewErrorIndex = undefined;
+    if (current.mediaContentId) {
+      this._mediaResolveCache.delete(current.mediaContentId);
+      this._patchResource(current, { pendingAuth: true, resolveError: false, resolveRetried: true });
+      this._resolveResourceUrl(this._currentResource());
+    }
+  }
 
-    if (!resource) return;
+  _handlePreviewError(failed = this._currentResource()) {
+    const resource = this._currentResource();
+    if (!resource || resource.pendingAuth || resource.resolveError ||
+        this._getResourceKey(failed) !== this._getResourceKey(resource) || failed?.url !== resource.url) return;
     if (resource.mediaContentId && !resource.resolveRetried) {
       this._mediaResolveCache.delete(resource.mediaContentId);
       this._patchResource(resource, {
@@ -1477,20 +1545,22 @@ class GalleryCard extends LitElement {
       .replace(/%S/g, "ss");
   }
 
-  async _loadResources(hass) {
+  async _loadResources(hass, preserveSelection = false) {
     if (!hass || !this.config) return;
 
     const loadToken = ++this._loadToken;
     const skippedFolders = new Set();
 
-    this._isLoading = true;
-
-    this.currentResourceIndex = undefined;
-    this.resources = [];
-    this.errors = [];
-    this._previewErrorIndex = undefined;
-    this._itemsToShow = this.config.items_per_page;
-    this._cameraEntityIds = [];
+    const background = preserveSelection && !this._isLoading && Boolean(this.resources?.length);
+    if (!background) {
+      this._isLoading = true;
+      this.currentResourceIndex = undefined;
+      this.resources = [];
+      this.errors = [];
+      this._previewErrorIndex = undefined;
+      this._itemsToShow = this.config.items_per_page;
+      this._cameraEntityIds = [];
+    }
 
     const filterForDate = (this.config.enable_date_search ?? false) && this._isDateFiltered;
 
@@ -1557,11 +1627,9 @@ class GalleryCard extends LitElement {
             if (entityState.attributes.entity_picture !== undefined)
               entityCommands.push(this._loadCameraResource(entityId, entityState));
 
-            if (entityState.attributes.fileList !== undefined)
-              entityCommands.push(this._loadFilesResources(entityState.attributes.fileList, maximumFiles, fileNameFormat, fileNameDateBegins, captionFormat, reverseSort, filterForDate));
-
-            if (entityState.attributes.file_list !== undefined)
-              entityCommands.push(this._loadFilesResources(entityState.attributes.file_list, maximumFiles, fileNameFormat, fileNameDateBegins, captionFormat, reverseSort, filterForDate));
+            const files = entityState.attributes.file_list ?? entityState.attributes.fileList;
+            if (files !== undefined)
+              entityCommands.push(this._loadFilesResources(files, maximumFiles, fileNameFormat, fileNameDateBegins, captionFormat, reverseSort, filterForDate));
           }
         }
       }
@@ -1593,6 +1661,10 @@ class GalleryCard extends LitElement {
         flatResources.sort((x, y) => (dateValue(x) - dateValue(y)) * direction);
       }
 
+      if (!parsedDateSort && !randomSort && maximumFilesTotal !== undefined) {
+        flatResources.sort((a, b) => this._compareTitles(a, b) * (reverseSort ? -1 : 1));
+      }
+
       if (randomSort) {
         for (let index = flatResources.length - 1; index > 0; index--) {
           const r = Math.floor(Math.random() * (index + 1));
@@ -1622,15 +1694,21 @@ class GalleryCard extends LitElement {
         flatResources = flatResources.filter(resource => resource.isHass || fileCount++ < maximumFilesTotal);
       }
 
+      const previousKey = background ? this._getResourceKey(this._currentResource()) : "";
+      const index = previousKey ? Math.max(0, flatResources.findIndex(r => this._getResourceKey(r) === previousKey)) : 0;
       this.resources = flatResources;
       this._cameraEntityIds = flatResources.filter(resource => resource.isHass).map(resource => resource.name);
-      this.currentResourceIndex = 0;
-      this._pendingAutoplayKey = (this.config.video_autoplay && this.resources.length > 0)
-        ? this._getResourceKey(this.resources[0])
-        : undefined;
-      this._resolveResourceUrl(this.resources[0]);
+      this.currentResourceIndex = index;
+      this._itemsToShow = Math.max(this._itemsToShow, index + 1);
+      const selected = this.resources[index];
+      if (!previousKey || this._getResourceKey(selected) !== previousKey) {
+        this._previewErrorIndex = undefined;
+        this._pendingAutoplayKey = selected && this.config.video_autoplay ? this._getResourceKey(selected) : undefined;
+      } else if (this._previewErrorIndex !== undefined) this._previewErrorIndex = index;
+      this._resolveResourceUrl(selected);
+      if (!selected && this._isModalOpen) this._closeViewer();
       this._addKeyNavigationListener();
-      this.updateComplete.then(() => this._scrollThumbnailIntoView(0));
+      this.updateComplete.then(() => this._scrollThumbnailIntoView(index));
 
       const loadErrors = resources.filter(result => result.error).flat(Number.POSITIVE_INFINITY);
 
@@ -1683,17 +1761,22 @@ class GalleryCard extends LitElement {
   async _loadMediaResource(hass, contentId, maximumFiles, folderFormat, fileNameFormat, fileNameDateBegins, captionFormat, recursive, reverseSort, includeVideo, includeImages, filterForDate, skippedFolders) {
     let mediaPath = contentId;
     const basePath = contentId.replace(/\/+$/, "");
+    const token = this._loadToken;
+    const empty = id => ({ media_class: "directory", media_content_id: id, children: [] });
     const browse = async id => {
+      if (token !== this._loadToken) return empty(id);
       try {
         const dir = await this._fetchMediaContents(hass, id);
+        if (token !== this._loadToken) return empty(id);
 
         if (!Array.isArray(dir?.children)) throw new Error("媒体目录未返回文件清单");
         return dir;
       } catch (error) {
+        if (token !== this._loadToken) return empty(id);
         // A failed root is a source error. For a missing child, keep its siblings and report a partial listing.
         if (!id || id.replace(/\/+$/, "") === basePath) throw error;
         skippedFolders?.add(id);
-        return { media_class: "directory", media_content_id: id, children: [] };
+        return empty(id);
       }
     };
 
@@ -1735,7 +1818,7 @@ class GalleryCard extends LitElement {
         for (const { child, timestamp } of dateFolders) {
           if (stopBefore !== null && timestamp < stopBefore) break;
           mediaPath = child.media_content_id;
-          values = merge(await this._topMediaInFolder(browse, child, maximumFiles, includeVideo, includeImages));
+          values = merge(await this._collectMedia(browse, child, maximumFiles, true, true, includeVideo, includeImages, false, false));
           if (stopBefore === null && values.length === maximumFiles) {
             let boundary = timestamp;
 
@@ -1755,10 +1838,13 @@ class GalleryCard extends LitElement {
         for (const child of folders) {
           if (dated.has(child.media_content_id)) continue;
           mediaPath = child.media_content_id;
-          values = merge(await this._topMediaInFolder(browse, child, maximumFiles, includeVideo, includeImages));
+          values = merge(await this._collectMedia(browse, child, maximumFiles, true, true, includeVideo, includeImages, false, false));
         }
-      } else
-        values = await this._loadMedia(this, browse, mediaPath, browseLimit, recursive, reverseSort, includeVideo, includeImages, filterForDate, includeAdjacentDateFolders);
+      } else {
+        const id = mediaPath.endsWith("/") || mediaPath === "media-source://media_source" ? mediaPath : mediaPath + "/";
+        values = await this._collectMedia(browse, { media_content_id: id }, browseLimit, recursive, reverseSort,
+          includeVideo, includeImages, filterForDate, includeAdjacentDateFolders);
+      }
 
       let resources = [];
 
@@ -1787,132 +1873,35 @@ class GalleryCard extends LitElement {
     }
   }
 
-  async _topMediaInFolder(browse, root, limit, includeVideo, includeImages) {
-    const waiting = [];
-    const seen = new Set();
+  // Directory names do not order their contents. Visit each eligible branch with bounded concurrency;
+  // limited scans retain only the best N files between listings.
+  async _collectMedia(browse, root, limit, recursive, reverseSort, includeVideo, includeImages, filterForDate, includeAdjacentDateFolders) {
+    const waiting = [], seen = new Set();
     const enqueue = dir => {
       const key = String(dir.media_content_id || "").replace(/\/+$/, "") || dir;
-
       if (!seen.has(key) && (dir.media_content_id || Array.isArray(dir.children))) {
         seen.add(key);
         waiting.push(dir);
       }
     };
-    let best = [];
-
+    const compare = (a, b) => this._compareTitles(a, b) * (reverseSort ? -1 : 1);
+    const best = [];
     enqueue(root);
     while (waiting.length) {
-      // Directory names are not file order. Examine each branch, with bounded requests
-      // and at most limit retained winners between listings.
-      const directories = await Promise.all(waiting.splice(-4).map(dir => Array.isArray(dir.children) ?
-        dir : browse(dir.media_content_id)));
-
-      for (const dir of directories) {
-        const files = [];
-
-        for (const row of dir?.children || []) {
-          if (!this._shouldIncludeMediaItem(this, row, true, includeVideo, includeImages, false, false)) continue;
+      const batch = await Promise.all(waiting.splice(-4).map(dir => Array.isArray(dir.children) ? dir : browse(dir.media_content_id)));
+      for (const dir of batch) {
+        for (const row of dir.children) {
+          if (!this._shouldIncludeMediaItem(this, row, recursive, includeVideo, includeImages, filterForDate, includeAdjacentDateFolders)) continue;
           if (row.media_class === "directory") enqueue(row);
-          else files.push(row);
+          else best.push(row);
         }
-        if (files.length) best = best.concat(files).sort((a, b) => this._compareTitles(b, a)).slice(0, limit);
+        if (Number.isFinite(limit) && best.length > limit) {
+          best.sort(compare);
+          best.length = limit;
+        }
       }
     }
-    return best.map(row => ({ ...row, pending_authentication: true }));
-  }
-
-  async _loadMedia(reference, browse, contentId, maximumFiles, recursive, reverseSort, includeVideo, includeImages, filterForDate, includeAdjacentDateFolders) {
-    const mediaItem = {
-      media_class: "directory",
-      media_content_id: contentId
-    };
-
-    if (contentId.substring(contentId.length - 1, contentId.length) !== "/" && contentId !== "media-source://media_source") {
-      mediaItem.media_content_id += "/";
-    }
-
-    const hasFiniteLimit = Number.isFinite(maximumFiles) && maximumFiles > 0;
-    const values = recursive && hasFiniteLimit ?
-      await this._fetchMediaLimited(reference, browse, mediaItem, maximumFiles, reverseSort, includeVideo, includeImages, filterForDate, includeAdjacentDateFolders) :
-      await Promise.all(this._fetchMedia(reference, browse, mediaItem, recursive, includeVideo, includeImages, filterForDate, includeAdjacentDateFolders));
-    const mediaItems = values
-      .flat(Number.POSITIVE_INFINITY)
-      .filter(item => item !== undefined)
-      .sort((a, b) => this._compareTitles(a, b));
-
-    if (reverseSort)
-      mediaItems.reverse();
-
-    if (maximumFiles !== undefined && !Number.isNaN(maximumFiles) && maximumFiles < mediaItems.length) {
-      mediaItems.length = maximumFiles;
-    }
-
-    return mediaItems.map(item => ({
-      ...item,
-      pending_authentication: true
-    }));
-  }
-
-  _fetchMedia(reference, browse, mediaItem, recursive, includeVideo, includeImages, filterForDate, includeAdjacentDateFolders) {
-    const commands = [];
-
-    if (mediaItem.media_class === "directory") {
-      if (mediaItem.children) {
-        commands.push(
-          ...mediaItem.children
-            .filter(mediaItem => {
-              return this._shouldIncludeMediaItem(reference, mediaItem, recursive, includeVideo, includeImages, filterForDate, includeAdjacentDateFolders);
-            })
-            .map(mediaItem => {
-              return Promise.all(reference._fetchMedia(reference, browse, mediaItem, recursive, includeVideo, includeImages, filterForDate, includeAdjacentDateFolders));
-            }));
-      }
-      else {
-        commands.push(
-          browse(mediaItem.media_content_id)
-            .then(mediaItem => {
-              return Promise.all(reference._fetchMedia(reference, browse, mediaItem, recursive, includeVideo, includeImages, filterForDate, includeAdjacentDateFolders));
-            })
-        );
-      }
-    }
-
-    if (mediaItem.media_class !== "directory") {
-      commands.push(Promise.resolve(mediaItem));
-    }
-
-    return commands;
-  }
-
-  async _fetchMediaLimited(reference, browse, mediaItem, maximumFiles, reverseSort, includeVideo, includeImages, filterForDate, includeAdjacentDateFolders) {
-    const collectedItems = [];
-    const sortDirection = reverseSort ? -1 : 1;
-
-    const visit = async item => {
-      if (collectedItems.length >= maximumFiles) return;
-
-      if (item.media_class !== "directory") {
-        collectedItems.push(item);
-        return;
-      }
-
-      const directory = item.children ? item : await browse(item.media_content_id);
-      const children = [...(directory.children || [])]
-        .filter(child => this._shouldIncludeMediaItem(reference, child, true, includeVideo, includeImages, filterForDate, includeAdjacentDateFolders))
-        .sort((a, b) => this._compareTitles(a, b) * sortDirection);
-
-      for (const child of children) {
-        if (collectedItems.length >= maximumFiles) break;
-
-        if (child.media_class === "directory")
-          await visit(child);
-        else
-          collectedItems.push(child);
-      }
-    };
-
-    await visit(mediaItem);
-    return collectedItems;
+    return best.sort(compare).map(row => ({ ...row, pending_authentication: true }));
   }
 
   _shouldIncludeMediaItem(reference, mediaItem, recursive, includeVideo, includeImages, filterForDate, includeAdjacentDateFolders) {
@@ -1992,13 +1981,15 @@ class GalleryCard extends LitElement {
     }
 
     const request = this._fetchMediaItem(hass, mediaItemPath).then(auth => {
+      if (!auth?.url) throw new Error("未收到媒体地址");
+      if (this._mediaResolveInflight.get(mediaItemPath) !== request) return auth;
       this._setLimitedCacheEntry(this._mediaResolveCache, mediaItemPath, {
         url: auth.url,
         expiresAt: Date.now() + this._mediaResolveCacheMs
       }, this.config.media_cache_size);
       return auth;
     }).finally(() => {
-      this._mediaResolveInflight.delete(mediaItemPath);
+      if (this._mediaResolveInflight.get(mediaItemPath) === request) this._mediaResolveInflight.delete(mediaItemPath);
     });
 
     this._mediaResolveInflight.set(mediaItemPath, request);
@@ -2038,13 +2029,6 @@ class GalleryCard extends LitElement {
     if (Array.isArray(files)) {
       files = [...files].filter(file => typeof file === "string" && !file.includes("@eaDir"));
 
-      if (reverseSort)
-        files.reverse();
-
-      if (!filterForDate && maximumFiles !== undefined && !Number.isNaN(maximumFiles) && maximumFiles < files.length) {
-        files.length = maximumFiles;
-      }
-
       for (const file of files) {
         const filePath = file;
         let fileUrl;
@@ -2069,6 +2053,7 @@ class GalleryCard extends LitElement {
       }
 
       if (filterForDate && fileNameFormat) resources = this._filterResourcesForSelectedDate(resources);
+      resources.sort((a, b) => this._compareTitles(a, b) * (reverseSort ? -1 : 1));
       if (maximumFiles !== undefined && maximumFiles < resources.length) resources.length = maximumFiles;
     }
 
@@ -2149,6 +2134,7 @@ class GalleryCard extends LitElement {
       ...resource,
       url: "",
       mediaContentId: mediaItem.media_content_id,
+      title: mediaItem.title || undefined,
       mediaType,
       pendingAuth: true
     };
@@ -2273,7 +2259,9 @@ class GalleryCard extends LitElement {
   }
 
   _compareTitles(a, b) {
-    return String(a?.title || "").localeCompare(String(b?.title || ""));
+    const title = r => r.title || (r.name ? r.name + (r.extension ? "." + r.extension : "") : String(r.media_content_id || "").split("/").pop()) || "";
+    const key = r => r.media_content_id || r.mediaContentId || r.url || "";
+    return String(title(a)).localeCompare(String(title(b))) || String(key(a)).localeCompare(String(key(b)));
   }
 
   _canUpload() {
@@ -2287,7 +2275,7 @@ class GalleryCard extends LitElement {
       resource &&
       !resource.isHass &&
       typeof resource.mediaContentId === "string" &&
-      resource.mediaContentId.startsWith("media-source://media_source/local")
+      resource.mediaContentId.startsWith("media-source://media_source/local/") && !resource.mediaContentId.endsWith("/")
     );
   }
 
@@ -2326,24 +2314,28 @@ class GalleryCard extends LitElement {
 
     let latestDate = null;
 
-    if (!this._isLoading && !this._isDateFiltered && Array.isArray(this.resources)) {
+    const sensor = watchdog.stale_entity ? this._hass?.states?.[watchdog.stale_entity]?.state : null;
+    if (sensor === "off") return null;
+    const incomplete = Boolean(this.errors?.length) || (this.config.maximum_files > 0 && (this.config.random_sort || this.config.reverse_sort === false));
+    if (!this._isLoading && !this._isDateFiltered && !incomplete && Array.isArray(this.resources)) {
       for (const item of this.resources) {
-        if (item.date && (!latestDate || item.date.valueOf() > latestDate.valueOf())) {
+        const video = item.mediaType === "video" || (!item.mediaType && /^(mp4|m4v|mov|mkv|webm|avi|mpeg|mpg|ts|m2ts|3gp|ogv)$/i.test(item.extension || ""));
+        if (video && item.date && (!latestDate || item.date.valueOf() > latestDate.valueOf())) {
           latestDate = item.date;
         }
       }
     }
 
     const hoursSinceLatest = latestDate ? dayjs().diff(latestDate, "hour", true) : null;
-    const isBackendStale = Boolean(watchdog.stale_entity && this._hass?.states?.[watchdog.stale_entity]?.state === "on");
+    const isBackendStale = sensor === "on";
     const isFrontendStale = hoursSinceLatest !== null && hoursSinceLatest >= timeoutHours;
 
     if (isBackendStale || isFrontendStale) {
       const displayHours = hoursSinceLatest !== null && hoursSinceLatest >= 1 ? Math.floor(hoursSinceLatest) : timeoutHours;
       const alert = {
-        key: isBackendStale ? `stale:entity:${displayHours}` : `stale:local:${latestDate.valueOf()}`,
+        key: isBackendStale ? "stale:entity" : `stale:local:${latestDate.valueOf()}`,
         severity: "warning",
-        message: `已 ${displayHours} 小时未检测到新录像`,
+        message: isBackendStale ? "后端监控报告录像超时，请检查录像来源" : `当前列表中已 ${displayHours} 小时未见新录像`,
         hasErrorEntity: false
       };
 
@@ -2362,32 +2354,46 @@ class GalleryCard extends LitElement {
       <div class="watchdog-banner ${alert.severity}" role="status">
         <div class="watchdog-info">
           <ha-icon icon="${alert.severity === "error" ? "mdi:alert-octagon-outline" : "mdi:clock-alert-outline"}"></ha-icon>
-          <span class="watchdog-text">${alert.message}</span>
+          <span class="watchdog-text">${alert.message}${this._watchdogClear?.key === alert.key && this._watchdogClear.error ? html`<small class="watchdog-action-error" role="alert">${this._watchdogClear.error}</small>` : html``}</span>
         </div>
         <div class="watchdog-actions">
           ${this._canUpload() ? html`<button type="button" class="watchdog-btn primary" @click="${() => this._openUploadDialog()}">补传录像</button>` : html``}
-          <button type="button" class="watchdog-btn" @click="${() => this._dismissWatchdogAlert(alert)}">${alert.hasErrorEntity && this._hass?.user?.is_admin ? "清除" : "忽略"}</button>
+          <button type="button" class="watchdog-btn" ?disabled=${this._watchdogClear?.key === alert.key && this._watchdogClear.busy} @click="${() => this._dismissWatchdogAlert(alert)}">${this._watchdogClear?.busy && this._watchdogClear.key === alert.key ? "正在清除…" : alert.hasErrorEntity && this._hass?.user?.is_admin ? "清除" : "忽略"}</button>
         </div>
       </div>
     `;
   }
 
-  _dismissWatchdogAlert(alert) {
-    this._watchdogDismissedKey = alert.key;
-    if (alert.hasErrorEntity && this.config?.watchdog?.error_entity && this._hass?.user?.is_admin) {
-      Promise.resolve(this._hass.callService("input_text", "set_value", {
-        entity_id: this.config.watchdog.error_entity,
-        value: ""
-      })).catch(() => {});
-      Promise.resolve(this._hass.callService("persistent_notification", "dismiss", {
-        notification_id: "door_lock_watchdog_error"
-      })).catch(() => {});
+  async _dismissWatchdogAlert(alert) {
+    if (!alert || this._getWatchdogAlert()?.key !== alert.key) return;
+    const entityId = this.config?.watchdog?.error_entity;
+    if (!alert.hasErrorEntity || !entityId || !this._hass?.user?.is_admin) {
+      this._watchdogDismissedKey = alert.key;
+      return;
     }
+    if (this._watchdogClear?.key === alert.key && this._watchdogClear.busy) return;
+    const work = { key: alert.key, busy: true };
+    this._watchdogClear = work;
+    const hass = this._hass;
+    try {
+      await hass.callService("input_text", "set_value", { entity_id: entityId, value: "" });
+    } catch {
+      if (this._watchdogClear === work) this._watchdogClear = { key: alert.key, error: "未确认清除，请检查连接或权限后重试。" };
+      return;
+    }
+    if (this._watchdogClear !== work) return;
+    this._watchdogClear = null;
+    const state = String(this._hass?.states?.[entityId]?.state || "").trim();
+    if (state && "err:" + state !== alert.key) return;
+    if (state) this._watchdogDismissedKey = alert.key;
+    try { await hass.callService("persistent_notification", "dismiss", { notification_id: "door_lock_watchdog_error" }); }
+    catch { /* The source was cleared; removing the secondary notification is best effort. */ }
   }
 
   _openUploadDialog(lockedDate = null) {
     if (!this._canUpload() || this._uploadRun || this._uploadState.open) return;
 
+    this._uploadSession = {};
     this._uploadState = {
       open: true,
       owner: this._hass.user.id,
@@ -2550,7 +2556,7 @@ class GalleryCard extends LitElement {
 
     this._uploadRun = run;
     this._uploadState = { ...state, uploading: true, cancelling: false, dragOver: false,
-      currentProgress: 0, attempt: 0, attemptTotal: batch.length, error: "", canFallbackToRoot: false };
+      currentProgress: 0, attempt: 0, attemptTotal: batch.length, error: "", notice: "", canFallbackToRoot: false };
     let active = null;
     let lastTarget = null;
 
@@ -2573,7 +2579,7 @@ class GalleryCard extends LitElement {
         const target = { dir, name };
 
         this._setUploadItem(item.index, { target });
-        const response = await uploadFileToHA({
+        lastTarget = await uploadFileToHA({
           signal,
           hass: this._hass, file: item.file, targetFileName: name, mediaContentId: dir,
           registerXhr: xhr => { check(); this._activeUploadXhr = xhr; },
@@ -2583,7 +2589,6 @@ class GalleryCard extends LitElement {
           }
         });
         this._activeUploadXhr = null;
-        lastTarget = confirmedTarget(response, target);
         this._setUploadItem(item.index, { status: "done", target: lastTarget, detail: "" });
         active = null;
       }
@@ -2604,81 +2609,142 @@ class GalleryCard extends LitElement {
 
   async _refreshUploadedTarget(target) {
     if (!this.isConnected) return;
-    this._mediaResolveCache.clear();
+    const session = this._uploadSession;
+    const current = () => this.isConnected && this._uploadState.open && this._uploadSession === session;
+    this._clearResolveCache();
     this._clearBrowseCache();
     try {
       const work = this._loadResources(this._hass);
       const token = this._loadToken;
 
       await work;
-      if (token !== this._loadToken || !this.isConnected) return;
+      if (token !== this._loadToken || !current()) return;
       const ids = [target.dir + "/" + target.name, target.dir + "/" + encodeURIComponent(target.name)];
       const index = this.resources?.findIndex(row => ids.includes(row.mediaContentId)) ?? -1;
 
       if (index >= 0) this._selectResource(index);
+      const notice = this.errors?.length ? "结果已保留；画廊未能完整读取，可稍后刷新。" :
+        index < 0 ? "结果已保留；当前列表未显示该文件，请按清单目标核对日期、媒体源和数量限制。" : "";
+      this._uploadState = { ...this._uploadState, notice };
     } catch {
-      // A gallery refresh is not an upload failure: keep every confirmed receipt.
-      this._uploadState = { ...this._uploadState, notice: "结果已保留；画廊刷新失败，可稍后手动刷新。" };
+      if (current()) this._uploadState = { ...this._uploadState, notice: "结果已保留；画廊刷新失败，可稍后手动刷新。" };
     }
   }
 
   _openDeleteConfirm(resource) {
-    if (!this._canDelete(resource)) return;
+    if (!this._canDelete(resource) || this._deleteTarget) return;
+    const context = { id: resource.mediaContentId, owner: this._hass.user.id, load: this._loadToken };
 
+    this._deleteContext = context;
     this._deleteTarget = resource;
-    this._deleteError = "";
+    const prior = this._deleteChecks?.get(context.id);
+    const checked = prior?.present && prior.load === this._loadToken;
+    this._deleteNeedsCheck = Boolean(prior && !checked);
     this._isDeleting = false;
+    this._deleteNotice = "";
+    this._deleteError = checked ? "上次核对时目录中仍有同名文件，不能据此确定是原文件。请确认当前文件后再删除。" :
+      this._deleteNeedsCheck ? "上次删除未获确认。请先核对目标目录，不会重发删除请求。" : "";
     this.updateComplete.then(() => {
+      if (!this._deleteAllowed(context)) return;
       const dialog = this.shadowRoot?.querySelector("dialog.confirm-dialog");
-
       if (dialog && !dialog.open) dialog.showModal();
-      this.shadowRoot?.querySelector("dialog.confirm-dialog .btn-cancel")?.focus();
+      dialog?.querySelector(".btn-cancel")?.focus();
     });
   }
 
-  _closeDeleteConfirm() {
-    if (this._isDeleting) return;
+  _deleteAllowed(context) {
+    return Boolean(context && this._deleteContext === context && this.isConnected &&
+      this._canDelete(this._deleteTarget) && this._deleteTarget.mediaContentId === context.id &&
+      this._hass.user.id === context.owner);
+  }
 
-    const dialog = this.shadowRoot?.querySelector("dialog.confirm-dialog");
-
-    if (dialog?.open) dialog.close();
-    this._deleteTarget = null;
+  _discardDeleteConfirm() {
+    this._deleteContext = this._deleteTarget = null;
+    this._isDeleting = this._deleteNeedsCheck = false;
     this._deleteError = "";
+    const dialog = this.shadowRoot?.querySelector("dialog.confirm-dialog");
+    if (dialog?.open) dialog.close();
+  }
+
+  _closeDeleteConfirm() {
+    if (!this._isDeleting) this._discardDeleteConfirm();
+  }
+
+  async _deleteReply(command) {
+    let timer;
+    try {
+      return await Promise.race([this._hass.callWS(command), new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("等待服务器回执超时")), 30000);
+      })]);
+    } finally { clearTimeout(timer); }
+  }
+
+  async _completeDelete(context, message) {
+    if (!this._deleteAllowed(context)) return;
+    this._deleteChecks?.delete(context.id);
+    const selected = this._currentResource();
+    const position = this.currentResourceIndex || 0;
+    this.resources = (this.resources || []).filter(row => row.mediaContentId !== context.id);
+    const kept = this.resources.indexOf(selected);
+    this.currentResourceIndex = kept >= 0 ? kept : Math.max(0, Math.min(position, this.resources.length - 1));
+    this._discardDeleteConfirm();
+    this._deleteNotice = message;
+    this._clearResolveCache();
+    this._clearBrowseCache();
+    // A top-N list may have additional entries outside its old window.
+    await this._loadResources(this._hass, true);
   }
 
   async _confirmDelete() {
-    const target = this._deleteTarget;
-
-    if (!target?.mediaContentId || this._isDeleting) return;
-
+    const context = this._deleteContext;
+    if (this._isDeleting || this._deleteNeedsCheck) return;
+    if (!this._deleteAllowed(context)) { this._discardDeleteConfirm(); return; }
+    if (context.load !== this._loadToken || !this.resources?.some(row => row.mediaContentId === context.id)) {
+      this._discardDeleteConfirm();
+      this._deleteNotice = "媒体清单已变化，未发送删除请求。请重新选择文件并确认。";
+      return;
+    }
+    // Keep the guard outside the dialog: closing, detaching or a late reply must not authorize a resend.
+    (this._deleteChecks ??= new Map()).set(context.id, { present: false });
     this._isDeleting = true;
     this._deleteError = "";
-
     try {
-      await this._hass.callWS({
-        type: "media_source/local_source/remove",
-        media_content_id: target.mediaContentId
-      });
-
-      this._clearBrowseCache();
-      this._mediaResolveCache.delete(target.mediaContentId);
-      const targetKey = this._getResourceKey(target);
-
-      this.resources = (this.resources || []).filter(item => this._getResourceKey(item) !== targetKey);
-      this._isDeleting = false;
-      this._closeDeleteConfirm();
-
-      if (this.resources.length === 0) {
-        this.currentResourceIndex = 0;
-        this._closeViewer();
-      } else {
-        const nextIndex = Math.min(this.currentResourceIndex, this.resources.length - 1);
-
-        this._selectResource(nextIndex);
-      }
+      await this._deleteReply({ type: "media_source/local_source/remove", media_content_id: context.id });
     } catch (error) {
+      if (!this._deleteAllowed(context)) return;
       this._isDeleting = false;
-      this._deleteError = error?.message || "删除失败，请检查权限或文件状态后重试";
+      this._deleteNeedsCheck = true;
+      this._deleteError = "未能确认是否删除，不会再次发送删除请求。请先核对目标目录。" + (error?.message || "");
+      return;
+    }
+    await this._completeDelete(context, "Home Assistant 已确认删除该文件。");
+  }
+
+  async _checkDeleteTarget() {
+    const context = this._deleteContext;
+    if (this._isDeleting || !this._deleteNeedsCheck || !this._deleteAllowed(context)) return;
+    const parent = context.id.slice(0, context.id.lastIndexOf("/"));
+    this._isDeleting = true;
+    try {
+      // Read the parent directly, not the card's cached, limited or date-filtered results.
+      const listing = await this._deleteReply({ type: "media_source/browse_media", media_content_id: parent });
+      if (!this._deleteAllowed(context)) return;
+      const directoryId = String(listing?.media_content_id || "").replace(/\/+$/, "").replace(/\/\.$/, "");
+      if (directoryId !== parent || listing?.media_class !== "directory" || !Array.isArray(listing.children) ||
+          listing.children.some(row => typeof row?.media_content_id !== "string" || !row.media_content_id.startsWith(parent + "/")))
+        throw new Error("没有返回对应目录的完整文件清单");
+      const leaf = id => {
+        const value = id.slice(id.lastIndexOf("/") + 1);
+        try { return decodeURIComponent(value); } catch { return value; }
+      };
+      if (listing.children.some(row => row.media_content_id === context.id || leaf(row.media_content_id) === leaf(context.id))) {
+        this._deleteChecks.set(context.id, { present: true, load: this._loadToken });
+        this._deleteError = "目录仍列有同名文件。请先核对是否为原文件；仍要删除时，关闭并重新选择确认。";
+      } else await this._completeDelete(context, "已核对目标目录，清单中已没有该文件；未重发删除请求。");
+    } catch (error) {
+      if (this._deleteAllowed(context)) this._deleteError = "尚无法核对目标目录，未重发删除请求。" + (error?.message || "");
+    } finally {
+      if (this._deleteContext === context) this._isDeleting = false;
     }
   }
 
@@ -2688,16 +2754,16 @@ class GalleryCard extends LitElement {
     const captureTime = target?.date ? target.date.format("YYYY-MM-DD HH:mm:ss") : "未知";
 
     return html`
-      <dialog class="confirm-dialog" @close="${() => { if (!this._isDeleting) this._deleteTarget = null; }}" @cancel="${e => { if (this._isDeleting) e.preventDefault(); }}">
+      <dialog class="confirm-dialog" aria-labelledby="gallery-delete-title" @close="${e => { if (!e.currentTarget.open && !this._isDeleting) this._discardDeleteConfirm(); }}" @cancel="${e => { if (this._isDeleting) e.preventDefault(); }}">
         ${target ? html`
           <div class="dialog-header">
             <div class="dialog-title danger">
               <ha-icon icon="mdi:alert-outline"></ha-icon>
-              <span>确认删除录像</span>
+              <span id="gallery-delete-title">${this._deleteNeedsCheck ? "核对删除结果" : "确认删除录像"}</span>
             </div>
           </div>
           <div class="dialog-body">
-            <p class="confirm-warning">此操作将永久删除本地文件，<strong>删除后不可恢复</strong>：</p>
+            <p class="confirm-warning">${this._deleteNeedsCheck ? "核对只读取目标目录，不会删除文件。" : html`此操作将永久删除本地文件，<strong>删除后不可恢复</strong>：`}</p>
             <div class="confirm-meta">
               <div><span>文件名：</span><code>${fileName}</code></div>
               <div><span>拍摄时间：</span><span>${captureTime}</span></div>
@@ -2706,10 +2772,12 @@ class GalleryCard extends LitElement {
             ${this._deleteError ? html`<div class="upload-error" role="alert"><ha-icon icon="mdi:alert-circle-outline"></ha-icon><div>${this._deleteError}</div></div>` : html``}
           </div>
           <div class="dialog-footer">
-            <button type="button" class="btn-secondary btn-cancel" ?disabled=${this._isDeleting} @click="${this._closeDeleteConfirm}">取消</button>
-            <button type="button" class="btn-danger" ?disabled=${this._isDeleting} @click="${this._confirmDelete}">
-              ${this._isDeleting ? "正在删除..." : "确认删除"}
-            </button>
+            <button type="button" class="btn-secondary btn-cancel" ?disabled=${this._isDeleting} @click="${this._closeDeleteConfirm}">${this._deleteNeedsCheck ? "关闭" : "取消"}</button>
+            ${this._deleteNeedsCheck ? html`<button type="button" class="btn-secondary" ?disabled=${this._isDeleting} @click="${this._checkDeleteTarget}">
+              ${this._isDeleting ? "正在核对…" : "核对目标目录"}
+            </button>` : html`<button type="button" class="btn-danger" ?disabled=${this._isDeleting} @click="${this._confirmDelete}">
+              ${this._isDeleting ? "正在删除…" : "确认删除"}
+            </button>`}
           </div>
         ` : html``}
       </dialog>
@@ -3004,6 +3072,8 @@ class GalleryCard extends LitElement {
         flex-direction: column;
         background: var(--gallery-surface);
       }
+      .stage .date-chips { background: var(--gallery-surface); }
+      .operation-note { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
       .date-chips {
         position: relative;
         flex: none;
@@ -3074,6 +3144,7 @@ class GalleryCard extends LitElement {
         opacity: 0;
         pointer-events: none;
       }
+      .error-list .empty-action { color: var(--gallery-text); border-color: var(--gallery-divider); margin-top: 6px; }
       .error-list {
         background: var(--gallery-surface);
         overflow-wrap: anywhere;
@@ -3323,9 +3394,6 @@ class GalleryCard extends LitElement {
       }
       .menu-left .timeline {
         border-right: 1px solid var(--gallery-divider);
-      }
-      .menu-hidden .timeline {
-        display: none;
       }
       /* Filmstrip layouts (top/bottom): info bar and date chips share one row above the strip. */
       .menu-top .timeline,
@@ -3769,6 +3837,7 @@ class GalleryCard extends LitElement {
         min-width: 0;
         flex: 1 1 220px;
       }
+      .watchdog-action-error { display: block; margin-top: 4px; }
       .watchdog-banner.warning .watchdog-info ha-icon {
         color: var(--warning-color, #ffa600);
         flex: none;

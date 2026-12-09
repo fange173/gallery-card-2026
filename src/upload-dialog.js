@@ -221,20 +221,30 @@ export async function resolveUniqueFileName(hass, mediaContentId, desiredFileNam
   return uniqueName(desiredFileName, existing);
 }
 
-/** A valid media-source receipt takes precedence over the requested directory and filename. */
-export function confirmedTarget(response, requested) {
-  try {
-    const id = JSON.parse(response)?.media_content_id;
-    const prefix = "media-source://media_source/";
-
-    if (typeof id === "string" && id.startsWith(prefix) && !/[?#\r\n]/.test(id)) {
+// Empty success bodies are supported for older HA versions. A nonempty body must explicitly acknowledge the upload.
+function confirmedTarget(status, type, response, requested) {
+  const unknown = message => Object.assign(new Error(message), { unconfirmed: true });
+  if (![200, 201, 204].includes(status)) throw unknown("服务器未确认保存（HTTP " + status + "）");
+  const text = String(response || "").trim();
+  if (/text\/html/i.test(type) || text.startsWith("<")) throw unknown("服务器返回的是网页，而非上传回执");
+  if (!text) return requested;
+  let data;
+  try { data = JSON.parse(text); } catch { throw unknown("服务器未返回可识别的上传回执"); }
+  if (!data || typeof data !== "object" || Array.isArray(data) || data.success === false || data.error || data.detail)
+    throw unknown("服务器没有确认保存成功");
+  if (!Object.hasOwn(data, "media_content_id") && data.success === true) return requested;
+  const id = data.media_content_id;
+  const prefix = "media-source://media_source/";
+  if (typeof id === "string" && id.startsWith(prefix)) {
+    // HA may return the literal requested basename, including a percent sign, instead of an encoded URL.
+    if (id === requested.dir + "/" + requested.name) return { ...requested, reported: true };
+    try {
       const parts = id.slice(prefix.length).split("/").map(decodeURIComponent);
-      const valid = parts.length >= 2 && parts.every(part => part && !part.includes("/") && !part.includes("\\") && part !== "." && part !== "..");
-
-      if (valid) return { dir: id.slice(0, id.lastIndexOf("/")), name: parts.at(-1), reported: true };
-    }
-  } catch { /* Older HA versions can acknowledge with an empty or non-JSON body. */ }
-  return requested;
+      if (parts.length >= 2 && parts.every(p => p && !/[\\/\r\n]/.test(p) && p !== "." && p !== ".."))
+        return { dir: id.slice(0, id.lastIndexOf("/")), name: parts.at(-1), reported: true };
+    } catch { /* An unrecognizable path is not a receipt. */ }
+  }
+  throw unknown("上传回执没有提供可核对的媒体路径");
 }
 
 /**
@@ -272,30 +282,10 @@ export async function uploadFileToHA({ hass, file, targetFileName, mediaContentI
 
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300) {
-        const type = xhr.getResponseHeader?.("Content-Type") || "";
-        const reply = String(xhr.responseText || "").trim();
-
-        if (xhr.status === 202) {
-          uncertain("服务器已受理请求，尚未确认保存");
-          return;
-        }
-        if (/text\/html/i.test(type) || /^\s*<(?:!doctype html|html)\b/i.test(reply)) {
-          uncertain("服务器返回的是网页，而非上传回执");
-          return;
-        }
-        if (reply && (/json/i.test(type) || reply.startsWith("{") || reply.startsWith("["))) {
-          let result;
-
-          try { result = JSON.parse(reply); } catch {
-            uncertain("服务器未返回完整的上传回执");
-            return;
-          }
-          if (result?.success === false || result?.error || result?.detail) {
-            uncertain("服务器没有确认保存成功");
-            return;
-          }
-        }
-        resolve(xhr.responseText);
+        try {
+          resolve(confirmedTarget(xhr.status, xhr.getResponseHeader?.("Content-Type") || "", xhr.responseText,
+            { dir: mediaContentId, name: targetFileName }));
+        } catch (error) { reject(error); }
         return;
       }
       if (xhr.status === 413) {

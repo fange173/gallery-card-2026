@@ -2,12 +2,16 @@
 
 ### Improvements
 
+* Rank file candidates across ordinary folders and sources before limiting, and refresh file-list sensors without losing a still-visible selection.
+* Keep unknown upload replies out of the success list. Check a lost deletion reply with a read-only directory listing; never retry deletion on its own.
+* Scope temporary media URLs and pending actions to the active session. Provide inline retry controls and preserve watchdog failure feedback.
+
 * Keep healthy media visible when a sibling directory cannot be read, and clear the partial-results warning on recovery.
 * Restore mount-error banners and rank dated recordings alongside root-level fallback uploads before limiting the gallery.
 * Keep per-file upload receipts, retry only outstanding items, and require manual reconciliation when a response is inconclusive.
 
 * Resolve media URLs only for visible or selected items instead of processing the full gallery in the background.
-* Stop recursive browsing at the configured media limit, batch visible URL updates, and add bounded directory/URL caches.
+* Bound directory concurrency and retained winners for limited scans, batch visible URL updates, and limit directory/URL caches.
 * Add compact title and reload controls, explicit loading/error states, and keyboard-accessible thumbnails.
 * Improve card-width responsive layouts, mobile scrolling, thumbnail sizing, and reduced-motion support.
 * Prevent cross-source configuration leakage, duplicate slideshow timers, and mutations of Home Assistant file-list attributes.

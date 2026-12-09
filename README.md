@@ -130,7 +130,7 @@ Supported object fields:
 | `title` | string | none | Title shown in the info bar. On phones the current item's time takes its place. |
 | `aspect_ratio` | string/number | `auto` | Preview and thumbnail ratio. `auto` uses the first loaded media (at least 1:1, so portrait items are pillarboxed) and remembers it in the browser, so later visits open at the right size; only the very first visit adjusts once after loading. Set `"4:3"`, `"16:9"`, or a number to fix it. |
 | `height` | string/number | `viewport` | `viewport` fills the screen below the dashboard header (best in a panel view). `auto` sizes to content for use as a regular card. Any CSS length (`600`, `"80vh"`) sets a fixed height. |
-| `menu_alignment` | string | `responsive` | `responsive`, `right`, `left`, `bottom`, `top`, or `hidden`. `top` and `bottom` show a horizontal filmstrip. Narrow cards always stack the preview above the timeline. |
+| `menu_alignment` | string | `responsive` | `responsive`, `right`, `left`, `bottom`, `top`, or `hidden`. `top` and `bottom` show a horizontal filmstrip. On narrow cards a visible timeline is stacked below the preview; `hidden` omits it entirely. |
 | `items_per_page` | number | `10` | Thumbnails loaded per page; more load automatically while scrolling. |
 | `show_reload` | boolean | `false` | Show a manual media reload button in the info bar. |
 
@@ -212,7 +212,9 @@ upload:
 | `upload.mkdir_service` | string | - | Service called with `{ folder }` when a target date folder does not exist (e.g. `shell_command.gallery_card_mkdir`). |
 | `upload.accept` | string | `video/*,image/*` | Accepted MIME types for the file picker. |
 
-The dialog stays open as a result list. Each original file has its own status and target. A returned HA media ID identifies the saved path; when a successful response omits it, the card labels the requested path instead. Retry sends only outstanding files. Root fallback applies only to the remaining items selected at that time, not to future additions. While a batch is running, adding or editing files is disabled.
+If a delete reply is lost, **Check target directory** only reads the parent directory. Reopening the dialog on the same card does not resend the deletion. If a same-name file remains, verify its identity before opening a new confirmation; the card cannot tell whether another writer replaced it. A missing entry is reported as a directory observation, not a server-confirmed deletion. After removal, limited galleries refill from the source.
+
+The dialog stays open as a result list. Each original file has its own status and target. A valid HA media ID identifies the saved path. A supported empty success response or an explicit success acknowledgement without a filename labels the requested path only. A proxy page, unrecognized response, or HTTP 202 stays unconfirmed even if the HTTP request succeeded. Retry sends only outstanding files. Root fallback applies only to the remaining items selected at that time, not to future additions. While a batch is running, adding or editing files is disabled.
 
 If the server may have received a file but the receipt is missing, check the indicated path. Mark it found to skip it, or explicitly queue it again if it is missing. Closing discards the local list, not uploaded files. Same-name files use a suffix without changing the recording timestamp. The directory check prevents known collisions; it is not an atomic reservation against another device or a recorder writing the same name. Use a dedicated directory when independent writers share a destination.
 
@@ -235,7 +237,7 @@ watchdog:
 | Name | Type | Default | Description |
 |------|------|---------|-------------|
 | `watchdog.enabled` | boolean | `false` | Enable the watchdog status banner. |
-| `watchdog.timeout_hours` | number | `24` | Frontend fallback threshold (hours) based on the latest dated item. |
+| `watchdog.timeout_hours` | number | `24` | Frontend fallback threshold (hours) based on dated videos, not photos. The configured backend sensor takes precedence when it reports on/off. |
 | `watchdog.stale_entity` | string | - | Optional backend `binary_sensor` indicating stale recordings. |
 | `watchdog.mount_error_entity` | string | - | Optional mount-error sensor. An `on` transition shows the access warning immediately. |
 | `watchdog.error_entity` | string | - | Optional `input_text` entity holding the latest automation error summary. |
@@ -253,7 +255,8 @@ See [`docs/ha-watchdog-package.yaml`](docs/ha-watchdog-package.yaml) for a ready
 - If a recorder stores after-midnight files in the previous day's folder, the default adjacent-folder search still assigns them to the date parsed from their filenames.
 - The manual reload action clears both directory and temporary URL caches.
 - Temporary media URLs are cached for less than the Home Assistant resolve expiration window.
-- File-list sensors are expected to expose `fileList` or `file_list` attributes.
+- File-list sensors expose `fileList` or `file_list`. Changes update the gallery and retain the current selection if it is still listed. Global filename limits compare candidates from every source.
+- Date controls remain available with a hidden timeline. A failed preview or source listing offers a retry even if the manual reload button is disabled.
 - Media-source items whose titles have no file extension are classified as image or video from the browse metadata.
 - A thumbnail whose temporary URL has expired is re-resolved once before it is shown as failed.
 - The root `gallery-card.js` file is generated from `src/gallery-card.js`.
