@@ -67,10 +67,11 @@ show_reload: true
 npm ci --cache /tmp/gallery-card-2026-npm-cache
 ```
 
-构建一次：
+构建并测试实际发布包：
 
 ```bash
 npm run build
+npm test
 ```
 
 监听源码变化：
@@ -211,7 +212,11 @@ upload:
 | `upload.mkdir_service` | string | - | 当目标日期子目录不存在时调用的服务（如 `shell_command.gallery_card_mkdir`），接收参数 `folder`。 |
 | `upload.accept` | string | `video/*,image/*` | 文件选择器允许的 MIME 类型。 |
 
-> **反向代理大文件上传提示**：如果通过 Nginx / Caddy 等反向代理访问 Home Assistant 且上传大视频时遇到 `HTTP 413`，请在反向代理中调大 `client_max_size`（例如 `client_max_size 200M;`）。
+上传后弹窗会保留结果清单，逐项列出原名、状态和目标。HA返回媒体ID时显示实际保存路径；成功但不回传文件名时，明确标为提交目标。重试只发送未完成项。「剩余文件改传根目录」仅影响当时的剩余项，后来追加的文件仍按日期归档。上传期间不能追加或编辑。
+
+断网、中止或代理返回网页时，可能出现「已发送、未收到回执」。先核对所列目标：已找到就标为已核对，未保存才重新排队。关闭清单不会删除已经上传的文件，但不会保留本次队列。同名时增加后缀，不改变拍摄时间。目录检查可避开已知重名，但不能锁住其他设备或录像程序的同时写入；多个写入端可能同名时，请使用独立补传目录。
+
+> **反向代理大文件上传提示**：如果通过 Nginx / Caddy 等反向代理访问 Home Assistant 且上传大视频时遇到 `HTTP 413`，请分别核对当前HA版本的上传上限与代理配置（Nginx用 `client_max_body_size`，Caddy用 `request_body max_size`）。
 
 ### 漏录与异常监控 (`watchdog`)
 
@@ -248,7 +253,7 @@ watchdog:
 ## 说明
 
 - `media-source://` 条目需要解析 `resolve_media` URL。卡片会优先解析主预览，之后仅在缩略图进入滚动视口或被选中时继续解析。
-- 递归来源配置 `maximum_files` 后，收集到足够数量的排序媒体便会停止遍历，不再展开完整目录树。
+- 日期目录倒序时，先收集最新日期目录的候选，再与根目录补传文件一起截取上限。名额填满后仍检查边界前 `date_search_adjacent_days` 天的目录（默认1天），以免漏掉归在昨天目录的零点后录像。普通分组按文件名而不是遍历顺序比较；目录日期可能错位超过这个窗口时，配置 `file_name_format` 并启用 `parsed_date_sort: true` 进行全量比较。按解析日期或随机排序时先收集候选，再应用单来源或总数上限；大库在这些模式下可能需要多浏览一些目录。
 - 如果采集程序把零点后的文件保存在前一天目录中，默认的相邻目录搜索仍会按文件名解析出的实际日期归类。
 - 手动刷新会同时清除目录缓存和临时媒体 URL 缓存。
 - 临时媒体 URL 的缓存时间短于 Home Assistant resolve 过期窗口。

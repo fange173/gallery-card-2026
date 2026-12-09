@@ -1,4 +1,4 @@
-import { LitElement, html, css } from "lit-element";
+import { LitElement, html, css } from "lit-element/lit-element.js";
 import { repeat } from "lit-html/directives/repeat.js";
 import dayjs from "dayjs";
 import "dayjs/locale/zh-cn";
@@ -6,8 +6,10 @@ import customParseFormat from "dayjs/plugin/customParseFormat";
 import relativeTime from "dayjs/plugin/relativeTime";
 import {
   computeQueuePreview,
+  confirmedTarget,
   ensureTargetDirectory,
   inferDateFromFile,
+  isUploadPending,
   renderUploadDialog,
   resolveUniqueFileName,
   uploadFileToHA
@@ -80,13 +82,16 @@ class GalleryCard extends LitElement {
       dragOver: false,
       uploading: false,
       currentProgress: 0,
-      completedCount: 0,
+      attempt: 0,
+      attemptTotal: 0,
+      cancelling: false,
+      notice: "",
       error: "",
       canFallbackToRoot: false,
-      forceRoot: false,
       lockedDate: null
     };
     this._activeUploadXhr = null;
+    this._uploadRun = null;
     this._deleteTarget = null;
     this._isDeleting = false;
     this._deleteError = "";
@@ -669,9 +674,17 @@ class GalleryCard extends LitElement {
       enabled: Boolean(config.watchdog.enabled),
       timeout_hours: Number.isFinite(watchdogTimeout) && watchdogTimeout > 0 ? watchdogTimeout : 24,
       stale_entity: String(config.watchdog.stale_entity || "").trim(),
+      mount_error_entity: String(config.watchdog.mount_error_entity || "").trim(),
       error_entity: String(config.watchdog.error_entity || "").trim(),
       toggle_entity: String(config.watchdog.toggle_entity || "").trim()
     } : { enabled: false };
+
+    if (this._uploadState.open && !uploadConfig.enabled) {
+      this._cancelActiveUpload();
+      this._discardUploadDialog();
+    } else if (this._uploadRun && JSON.stringify(uploadConfig) !== this._uploadRun.config) {
+      this._cancelActiveUpload();
+    }
 
     this.config = {
       ...configWithoutEntity,
@@ -725,7 +738,17 @@ class GalleryCard extends LitElement {
     const previousHass = this._hass;
 
     this._hass = hass;
+    if (this._uploadState.open && (!this._canUpload() || this._uploadState.owner !== hass?.user?.id)) {
+      this._cancelActiveUpload();
+      this._discardUploadDialog();
+    }
+    if (Boolean(previousHass?.user?.is_admin) !== Boolean(hass?.user?.is_admin)) this.requestUpdate();
     if (!this.config) return;
+    const mount = this.config.watchdog?.mount_error_entity;
+
+    if (this._watchdogDismissedKey === "mount:error" && mount && hass?.states?.[mount]?.state === "off") {
+      this._watchdogDismissedKey = ""; // A later outage is a new incident.
+    }
 
     if (this.resources === undefined)
       this._loadResources(hass);
@@ -746,7 +769,7 @@ class GalleryCard extends LitElement {
 
     if (!watchdog?.enabled) return false;
 
-    const watchedIds = [watchdog.stale_entity, watchdog.error_entity, watchdog.toggle_entity].filter(Boolean);
+    const watchedIds = [watchdog.stale_entity, watchdog.mount_error_entity, watchdog.error_entity, watchdog.toggle_entity].filter(Boolean);
 
     return watchedIds.some(entityId => previousHass?.states[entityId] !== hass?.states[entityId]);
   }
@@ -754,8 +777,7 @@ class GalleryCard extends LitElement {
   disconnectedCallback() {
     super.disconnectedCallback();
     this.shadowRoot?.querySelector(".resource-viewer video")?.pause();
-    this._activeUploadXhr?.abort();
-    this._activeUploadXhr = null;
+    this._cancelActiveUpload();
     this._removeKeyNavigationListener();
     this._clearSlideshowTimer();
     this._closeViewer();
@@ -1482,8 +1504,8 @@ class GalleryCard extends LitElement {
     const parsedDateSort = this.config.parsed_date_sort ?? false;
     const reverseSort = this.config.reverse_sort ?? true;
     const randomSort = this.config.random_sort ?? false;
-    const canPrelimitEachEntity = maximumFilesPerEntity || (!parsedDateSort && !randomSort);
-    const maximumFiles = canPrelimitEachEntity ? maximumFilesRaw : undefined;
+    const orderBeforeLimit = Boolean(parsedDateSort || randomSort);
+    const maximumFiles = orderBeforeLimit ? undefined : maximumFilesRaw;
 
     const fetchAll = () => {
       const entityCommands = [];
@@ -1548,7 +1570,15 @@ class GalleryCard extends LitElement {
 
       if (loadToken !== this._loadToken) return;
 
-      let flatResources = resources.filter(result => !result.error).flat(Number.POSITIVE_INFINITY);
+      const sourceOf = new Map();
+      let flatResources = resources.filter(result => !result.error).flatMap((result, source) => {
+        const items = Array.isArray(result) ? result.flat(Infinity) : [result];
+
+        if (maximumFilesPerEntity && orderBeforeLimit && maximumFilesRaw !== undefined) {
+          items.forEach(item => sourceOf.set(item, source));
+        }
+        return items;
+      });
 
       if (filterForDate) flatResources = this._filterResourcesForSelectedDate(flatResources);
 
@@ -1570,6 +1600,18 @@ class GalleryCard extends LitElement {
         }
       }
 
+      if (sourceOf.size) {
+        const counts = new Map();
+
+        flatResources = flatResources.filter(item => {
+          if (item.isHass) return true;
+          const source = sourceOf.get(item);
+          const count = counts.get(source) || 0;
+
+          counts.set(source, count + 1);
+          return count < maximumFilesRaw;
+        });
+      }
       if (maximumFilesTotal !== undefined && maximumFilesTotal < flatResources.length) {
         // Cameras are always kept, but they still take up slots of the total limit.
         let fileCount = flatResources.filter(resource => resource.isHass).length;
@@ -1635,7 +1677,7 @@ class GalleryCard extends LitElement {
       const includeAdjacentDateFolders = needsExactDateFilter && this.config.date_search_adjacent_days > 0;
       const browseLimit = needsExactDateFilter ? undefined : maximumFiles;
 
-      if (!filterForDate && folderFormat && reverseSort && maximumFiles !== undefined && !Number.isNaN(maximumFiles)) {  // Can do more targeted folder searching under these conditions
+      if (recursive && !filterForDate && folderFormat && reverseSort && Number.isFinite(maximumFiles)) {
         const basePath = contentId.replace(/\/+$/, "");
         const rootDirectory = await this._fetchMediaContents(hass, basePath);
         const rootChildren = rootDirectory?.children || [];
@@ -1645,8 +1687,8 @@ class GalleryCard extends LitElement {
             ...child,
             pending_authentication: true
           }));
-        const dateFolders = rootChildren
-          .filter(child => child.media_class === "directory")
+        const folders = rootChildren.filter(child => this._shouldIncludeMediaItem(this, child, true, false, false, false, false));
+        const dateFolders = folders
           .map(child => {
             const folderTitle = String(child.title || "").replace(/\/$/, "");
             const parsedDate = dayjs(folderTitle, folderFormat, true);
@@ -1658,20 +1700,38 @@ class GalleryCard extends LitElement {
           .filter(Boolean)
           .sort((a, b) => (b.timestamp - a.timestamp) || this._compareTitles(b.child, a.child));
 
-        values.push(...rootFiles);
+        const descending = (a, b) => this._compareTitles(b, a);
+        const merge = items => values.concat(items).sort(descending).slice(0, maximumFiles);
+        const dated = new Set(dateFolders.map(({ child }) => child.media_content_id));
+        let stopBefore = null;
 
-        for (const { child } of dateFolders) {
-          if (values.length >= maximumFiles) break;
-
+        // A full root listing must never hide the latest dated recordings. Also check the
+        // boundary's adjacent days: a recorder can file an after-midnight clip under yesterday.
+        for (const { child, timestamp } of dateFolders) {
+          if (stopBefore !== null && timestamp < stopBefore) break;
           mediaPath = child.media_content_id;
-          const remaining = maximumFiles - values.length;
-          const folderValues = await this._loadMedia(this, hass, mediaPath, remaining, false, reverseSort, includeVideo, includeImages, false, false);
+          values = merge(await this._topMediaInFolder(hass, child, maximumFiles, includeVideo, includeImages));
+          if (stopBefore === null && values.length === maximumFiles) {
+            let boundary = timestamp;
 
-          values.push(...folderValues);
+            if (fileNameFormat) {
+              for (const row of values) {
+                const date = this._createFileResource(row.title || row.media_content_id, fileNameFormat, fileNameDateBegins)?.date;
+
+                if (date) boundary = Math.min(boundary, date.valueOf());
+              }
+            }
+            stopBefore = dayjs(boundary).startOf("day").subtract(this.config.date_search_adjacent_days ?? 1, "day").valueOf();
+          }
         }
 
-        values.sort((a, b) => this._compareTitles(b, a));
-        if (values.length > maximumFiles) values.length = maximumFiles;
+        values = merge(rootFiles);
+        // Ordinary camera/category folders have no chronological bound.
+        for (const child of folders) {
+          if (dated.has(child.media_content_id)) continue;
+          mediaPath = child.media_content_id;
+          values = merge(await this._topMediaInFolder(hass, child, maximumFiles, includeVideo, includeImages));
+        }
       } else
         values = await this._loadMedia(this, hass, mediaPath, browseLimit, recursive, reverseSort, includeVideo, includeImages, filterForDate, includeAdjacentDateFolders);
 
@@ -1700,6 +1760,40 @@ class GalleryCard extends LitElement {
         message: error.message
       };
     }
+  }
+
+  async _topMediaInFolder(hass, root, limit, includeVideo, includeImages) {
+    const waiting = [];
+    const seen = new Set();
+    const enqueue = dir => {
+      const key = String(dir.media_content_id || "").replace(/\/+$/, "") || dir;
+
+      if (!seen.has(key) && (dir.media_content_id || Array.isArray(dir.children))) {
+        seen.add(key);
+        waiting.push(dir);
+      }
+    };
+    let best = [];
+
+    enqueue(root);
+    while (waiting.length) {
+      // Directory names are not file order. Examine each branch, with bounded requests
+      // and at most limit retained winners between listings.
+      const directories = await Promise.all(waiting.splice(-4).map(dir => Array.isArray(dir.children) ?
+        dir : this._fetchMediaContents(hass, dir.media_content_id)));
+
+      for (const dir of directories) {
+        const files = [];
+
+        for (const row of dir?.children || []) {
+          if (!this._shouldIncludeMediaItem(this, row, true, includeVideo, includeImages, false, false)) continue;
+          if (row.media_class === "directory") enqueue(row);
+          else files.push(row);
+        }
+        if (files.length) best = best.concat(files).sort((a, b) => this._compareTitles(b, a)).slice(0, limit);
+      }
+    }
+    return best.map(row => ({ ...row, pending_authentication: true }));
   }
 
   async _loadMedia(reference, hass, contentId, maximumFiles, recursive, reverseSort, includeVideo, includeImages, filterForDate, includeAdjacentDateFolders) {
@@ -2267,40 +2361,46 @@ class GalleryCard extends LitElement {
   }
 
   _openUploadDialog(lockedDate = null) {
-    if (!this._canUpload()) return;
+    if (!this._canUpload() || this._uploadRun || this._uploadState.open) return;
 
     this._uploadState = {
       open: true,
+      owner: this._hass.user.id,
       items: [],
       dragOver: false,
       uploading: false,
       currentProgress: 0,
-      completedCount: 0,
+      attempt: 0,
+      attemptTotal: 0,
+      cancelling: false,
+      notice: "",
       error: "",
       canFallbackToRoot: false,
-      forceRoot: false,
       lockedDate: lockedDate ? dayjs(lockedDate).startOf("day").toDate() : null
     };
     this.updateComplete.then(() => {
       const dialog = this.shadowRoot?.querySelector("dialog.upload-dialog");
 
-      if (dialog && !dialog.open) dialog.showModal();
+      if (this._uploadState.open && dialog && !dialog.open) dialog.showModal();
     });
   }
 
   _closeUploadDialog() {
     if (this._uploadState?.uploading) return;
+    this._discardUploadDialog();
+  }
 
+  _discardUploadDialog() {
     const dialog = this.shadowRoot?.querySelector("dialog.upload-dialog");
 
     if (dialog?.open) dialog.close();
     this._uploadState = { ...this._uploadState, open: false, items: [], error: "" };
   }
 
-  _handleUploadDialogClosed() {
-    if (this._uploadState?.open) {
-      this._uploadState = { ...this._uploadState, open: false, uploading: false };
-    }
+  _handleUploadDialogClosed(event) {
+    if (event?.currentTarget?.open || !this._uploadState?.open) return;
+    this._cancelActiveUpload();
+    this._uploadState = { ...this._uploadState, open: false, items: [] };
   }
 
   _handleUploadDialogCancel(event) {
@@ -2309,7 +2409,7 @@ class GalleryCard extends LitElement {
 
   _handleUploadDragOver(event) {
     event.preventDefault();
-    if (!this._uploadState.dragOver) {
+    if (!this._uploadState.uploading && !this._uploadState.dragOver) {
       this._uploadState = { ...this._uploadState, dragOver: true };
     }
   }
@@ -2336,6 +2436,7 @@ class GalleryCard extends LitElement {
   }
 
   _addUploadFiles(fileList) {
+    if (!this._uploadState.open || this._uploadState.uploading) return;
     const fileNameFormat = this.config?.upload?.file_name_format || "YYYYMMDDHHmmss";
     const lockedDate = this._uploadState.lockedDate;
     const newItems = Array.from(fileList).map(file => {
@@ -2343,6 +2444,7 @@ class GalleryCard extends LitElement {
 
       return {
         file,
+        status: "pending",
         dateStr: inferred.format("YYYY-MM-DD"),
         timeStr: inferred.format("HH:mm:ss"),
         note: ""
@@ -2357,98 +2459,141 @@ class GalleryCard extends LitElement {
     };
   }
 
+  _setUploadItem(index, patch) {
+    const items = this._uploadState.items.map((item, idx) => idx === index ? { ...item, ...patch } : item);
+
+    this._uploadState = { ...this._uploadState, items };
+  }
+
   _removeUploadItem(index) {
+    if (this._uploadState.uploading || !isUploadPending(this._uploadState.items[index])) return;
     const items = this._uploadState.items.filter((_, idx) => idx !== index);
 
     this._uploadState = { ...this._uploadState, items, error: "", canFallbackToRoot: false };
   }
 
   _updateUploadItem(index, patch) {
-    const items = this._uploadState.items.map((item, idx) => idx === index ? { ...item, ...patch } : item);
+    const item = this._uploadState.items[index];
 
-    this._uploadState = { ...this._uploadState, items, error: "", canFallbackToRoot: false };
+    if (this._uploadState.uploading || !item || !isUploadPending(item)) return;
+    this._setUploadItem(index, { ...patch, status: "pending", target: null, detail: "" });
+    this._uploadState = { ...this._uploadState, error: "", canFallbackToRoot: false };
+  }
+
+  _resolveUploadUncertainty(index, foundOnServer) {
+    const item = this._uploadState.items[index];
+
+    if (this._uploadState.uploading || item?.status !== "unknown") return;
+    this._setUploadItem(index, { status: foundOnServer ? "checked" : "pending",
+      target: foundOnServer ? item.target : null, detail: "" });
+    this._uploadState = { ...this._uploadState, error: "", canFallbackToRoot: false };
+    if (foundOnServer && item.target) this._refreshUploadedTarget(item.target);
   }
 
   _retryUploadToRoot() {
-    this._uploadState = { ...this._uploadState, forceRoot: true, error: "", canFallbackToRoot: false };
-    this._startUpload();
+    if (this._uploadState.uploading || !this._uploadState.canFallbackToRoot) return;
+    const items = this._uploadState.items.map(item => isUploadPending(item)
+      ? { ...item, forceRoot: true, status: "pending", target: null, detail: "" } : item);
+
+    this._uploadState = { ...this._uploadState, items, error: "", canFallbackToRoot: false };
+    return this._startUpload();
   }
 
   _cancelActiveUpload() {
+    if (!this._uploadRun) return;
+    this._uploadRun.controller.abort();
+    this._uploadState = { ...this._uploadState, cancelling: true };
     this._activeUploadXhr?.abort();
-    this._activeUploadXhr = null;
   }
 
   async _startUpload() {
-    const uploadConfig = this.config?.upload || {};
-    const previews = computeQueuePreview(this._uploadState.items, uploadConfig);
+    const state = this._uploadState;
 
-    if (previews.length === 0 || this._uploadState.uploading) return;
+    if (!state.open || state.uploading || this._uploadRun || !this._canUpload()) return;
+    const config = this.config.upload;
+    const batch = computeQueuePreview(state.items, config).filter(isUploadPending);
 
-    this._uploadState = {
-      ...this._uploadState,
-      uploading: true,
-      completedCount: 0,
-      currentProgress: 0,
-      error: "",
-      canFallbackToRoot: false
+    if (!batch.length) return;
+    const run = { controller: new AbortController(), user: this._hass.user.id, config: JSON.stringify(config) };
+    const signal = run.controller.signal;
+    const check = () => {
+      if (signal.aborted || !this._uploadState.open) throw new Error("已停止，未发送后续文件。");
+      if (!this._canUpload() || run.user !== this._hass.user.id || JSON.stringify(this.config.upload) !== run.config) {
+        throw new Error("管理员身份或上传配置已变更，请重新打开补传。");
+      }
     };
 
-    let lastUploadedBaseName = "";
+    this._uploadRun = run;
+    this._uploadState = { ...state, uploading: true, cancelling: false, dragOver: false,
+      currentProgress: 0, attempt: 0, attemptTotal: batch.length, error: "", canFallbackToRoot: false };
+    let active = null;
+    let lastTarget = null;
 
     try {
-      for (let idx = 0; idx < previews.length; idx++) {
-        const item = previews[idx];
-        const targetDir = await ensureTargetDirectory(
-          this._hass,
-          uploadConfig.target_path || "media-source://media_source/local",
-          item.folderName,
-          uploadConfig.mkdir_service,
-          this._uploadState.forceRoot
-        );
-        const safeFileName = await resolveUniqueFileName(this._hass, targetDir, item.targetFileName);
+      for (const [step, item] of batch.entries()) {
+        check();
+        active = item;
+        this._setUploadItem(item.index, { status: "active", detail: "", target: null });
+        this._uploadState = { ...this._uploadState, attempt: step + 1, currentProgress: 0 };
+        if (item.invalid) throw new Error("请先填写有效的日期和时间，本次未上传。");
+        const dir = await ensureTargetDirectory(this._hass, config.target_path || "media-source://media_source/local", item.folderName, config.mkdir_service, signal);
 
-        await uploadFileToHA({
-          hass: this._hass,
-          file: item.file,
-          targetFileName: safeFileName,
-          mediaContentId: targetDir,
-          registerXhr: xhr => { this._activeUploadXhr = xhr; },
+        check();
+        const reserved = this._uploadState.items
+          .filter(row => row.target?.dir === dir && ["done", "checked", "unknown"].includes(row.status))
+          .map(row => row.target.name);
+        const name = await resolveUniqueFileName(this._hass, dir, item.targetFileName, reserved, signal);
+
+        check();
+        const target = { dir, name };
+
+        this._setUploadItem(item.index, { target });
+        const response = await uploadFileToHA({
+          signal,
+          hass: this._hass, file: item.file, targetFileName: name, mediaContentId: dir,
+          registerXhr: xhr => { check(); this._activeUploadXhr = xhr; },
           onProgress: percent => {
-            this._uploadState = { ...this._uploadState, currentProgress: percent };
+            if (this._uploadRun === run && !signal.aborted)
+              this._uploadState = { ...this._uploadState, currentProgress: percent };
           }
         });
-
-        const dotIndex = safeFileName.lastIndexOf(".");
-
-        lastUploadedBaseName = dotIndex > 0 ? safeFileName.slice(0, dotIndex) : safeFileName;
-        this._uploadState = { ...this._uploadState, completedCount: idx + 1, currentProgress: 0 };
-      }
-
-      this._activeUploadXhr = null;
-      this._mediaResolveCache.clear();
-      this._clearBrowseCache();
-      this._uploadState = { ...this._uploadState, uploading: false };
-      this._closeUploadDialog();
-
-      await this._loadResources(this._hass);
-
-      if (lastUploadedBaseName && Array.isArray(this.resources)) {
-        const uploadedIndex = this.resources.findIndex(res => res.name === lastUploadedBaseName);
-
-        if (uploadedIndex >= 0) this._selectResource(uploadedIndex);
+        this._activeUploadXhr = null;
+        lastTarget = confirmedTarget(response, target);
+        this._setUploadItem(item.index, { status: "done", target: lastTarget, detail: "" });
+        active = null;
       }
     } catch (error) {
-      this._activeUploadXhr = null;
-      const isAborted = error?.message === "UPLOAD_ABORTED";
+      const uncertain = Boolean(error?.unconfirmed);
+      const detail = uncertain ? (error.message + "。请核对本项目标路径，再选择是否重传。") : (error?.message || "上传失败");
 
-      this._uploadState = {
-        ...this._uploadState,
-        uploading: false,
-        currentProgress: 0,
-        error: isAborted ? "上传已取消" : (error?.message || "上传失败，请重试"),
-        canFallbackToRoot: Boolean(error?.canFallbackToRoot)
-      };
+      if (active) this._setUploadItem(active.index, { status: uncertain ? "unknown" : (signal.aborted ? "pending" : "failed"), detail });
+      this._uploadState = { ...this._uploadState, error: detail, canFallbackToRoot: Boolean(error?.canFallbackToRoot) };
+    } finally {
+      this._activeUploadXhr = null;
+      this._uploadRun = null;
+      this._uploadState = { ...this._uploadState, uploading: false, cancelling: false, currentProgress: 0 };
+    }
+    if (lastTarget && this._uploadState.open && this._canUpload() && run.user === this._hass.user.id)
+      await this._refreshUploadedTarget(lastTarget);
+  }
+
+  async _refreshUploadedTarget(target) {
+    if (!this.isConnected) return;
+    this._mediaResolveCache.clear();
+    this._clearBrowseCache();
+    try {
+      const work = this._loadResources(this._hass);
+      const token = this._loadToken;
+
+      await work;
+      if (token !== this._loadToken || !this.isConnected) return;
+      const ids = [target.dir + "/" + target.name, target.dir + "/" + encodeURIComponent(target.name)];
+      const index = this.resources?.findIndex(row => ids.includes(row.mediaContentId)) ?? -1;
+
+      if (index >= 0) this._selectResource(index);
+    } catch {
+      // A gallery refresh is not an upload failure: keep every confirmed receipt.
+      this._uploadState = { ...this._uploadState, notice: "结果已保留；画廊刷新失败，可稍后手动刷新。" };
     }
   }
 
@@ -3575,6 +3720,7 @@ class GalleryCard extends LitElement {
       /* Watchdog alert banner */
       .watchdog-banner {
         display: flex;
+        flex-wrap: wrap;
         align-items: center;
         justify-content: space-between;
         gap: 10px;
@@ -3594,7 +3740,7 @@ class GalleryCard extends LitElement {
         align-items: center;
         gap: 8px;
         min-width: 0;
-        flex: 1 1 auto;
+        flex: 1 1 220px;
       }
       .watchdog-banner.warning .watchdog-info ha-icon {
         color: var(--warning-color, #ffa600);
@@ -3605,11 +3751,12 @@ class GalleryCard extends LitElement {
         flex: none;
       }
       .watchdog-text {
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
+        min-width: 0;
+        white-space: normal;
+        overflow-wrap: anywhere;
       }
       .watchdog-actions {
+        margin-inline-start: auto;
         display: flex;
         align-items: center;
         gap: 6px;
@@ -3682,6 +3829,10 @@ class GalleryCard extends LitElement {
         flex-direction: column;
         gap: 14px;
       }
+      .upload-dialog .dialog-header, .upload-dialog .dialog-footer, .upload-dialog .dialog-body > * {
+        flex: 0 0 auto;
+      }
+      .upload-dialog .dialog-body { min-height: 0; overscroll-behavior: contain; }
       .dialog-footer {
         display: flex;
         justify-content: flex-end;
@@ -3690,6 +3841,11 @@ class GalleryCard extends LitElement {
         border-top: 1px solid var(--gallery-divider);
       }
       .dropzone {
+        box-sizing: border-box;
+        width: 100%;
+        color: var(--gallery-text);
+        font: inherit;
+        background: var(--gallery-surface);
         border: 2px dashed var(--gallery-divider);
         border-radius: 12px;
         padding: 22px 16px;
@@ -3697,7 +3853,8 @@ class GalleryCard extends LitElement {
         cursor: pointer;
         transition: border-color 0.2s, background 0.2s;
       }
-      .dropzone:hover,
+      .dropzone:disabled { opacity: 0.65; pointer-events: none; }
+      .dropzone:not(:disabled):hover,
       .dropzone.drag-over {
         border-color: var(--gallery-accent);
         background: rgba(var(--gallery-accent-rgb), 0.08);
@@ -3707,11 +3864,13 @@ class GalleryCard extends LitElement {
         color: var(--gallery-accent);
       }
       .dropzone-text {
+        display: block;
         margin-top: 8px;
         font-size: 14px;
         font-weight: 500;
       }
       .dropzone-hint {
+        display: block;
         margin-top: 4px;
         font-size: 12px;
         color: var(--gallery-text-secondary);
@@ -3729,6 +3888,20 @@ class GalleryCard extends LitElement {
         flex-direction: column;
         gap: 8px;
       }
+      .upload-summary, .upload-reconcile {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+      }
+      .upload-summary { justify-content: space-between; font-size: 13px; }
+      .upload-summary span { color: var(--gallery-text-secondary); }
+      .upload-item-detail { line-height: 1.45; overflow-wrap: anywhere; }
+      .upload-item-status { align-self: flex-start; font-size: 12px; font-weight: 600; }
+      .upload-item[data-status="done"] .upload-item-status,
+      .upload-item[data-status="checked"] .upload-item-status { color: var(--success-color, var(--gallery-accent)); }
+      .upload-item[data-status="unknown"] .upload-item-status,
+      .upload-item[data-status="failed"] .upload-item-status { color: var(--error-color, #db4437); }
       .upload-item-head {
         display: flex;
         align-items: center;
@@ -3789,8 +3962,12 @@ class GalleryCard extends LitElement {
         gap: 6px;
         font-size: 12px;
         color: var(--gallery-text-secondary);
-        word-break: break-all;
+        min-width: 0;
+        overflow-wrap: anywhere;
       }
+      .upload-path { min-width: 0; }
+      .upload-path-name { display: inline-block; max-width: 100%; vertical-align: top; }
+      .upload-extension { white-space: nowrap; }
       .upload-item-preview ha-icon {
         --mdc-icon-size: 16px;
         flex: none;

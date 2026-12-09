@@ -54,3 +54,7 @@ jobs:
         run: npm ci
       - name: Build the project
         run: npm run build --if-present
+      - name: Test the shipped Lovelace module
+        run: npm test
+      - name: Ensure the checked-in bundle matches the sources
+        run: git diff --exit-code --quiet -- gallery-card.js || { echo "Rebuild gallery-card.js before committing changes"; exit 1; }

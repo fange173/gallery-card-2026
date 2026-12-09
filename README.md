@@ -67,10 +67,11 @@ Install dependencies:
 npm ci --cache /tmp/gallery-card-2026-npm-cache
 ```
 
-Build once:
+Build and test the generated module:
 
 ```bash
 npm run build
+npm test
 ```
 
 Watch source changes:
@@ -211,7 +212,11 @@ upload:
 | `upload.mkdir_service` | string | - | Service called with `{ folder }` when a target date folder does not exist (e.g. `shell_command.gallery_card_mkdir`). |
 | `upload.accept` | string | `video/*,image/*` | Accepted MIME types for the file picker. |
 
-> **Reverse proxy note**: If large video uploads fail with `HTTP 413` behind Nginx/Caddy, increase `client_max_size` (e.g. `client_max_size 200M;`) in your proxy config.
+The dialog stays open as a result list. Each original file has its own status and target. A returned HA media ID identifies the saved path; when a successful response omits it, the card labels the requested path instead. Retry sends only outstanding files. Root fallback applies only to the remaining items selected at that time, not to future additions. While a batch is running, adding or editing files is disabled.
+
+If the server may have received a file but the receipt is missing, check the indicated path. Mark it found to skip it, or explicitly queue it again if it is missing. Closing discards the local list, not uploaded files. Same-name files use a suffix without changing the recording timestamp. The directory check prevents known collisions; it is not an atomic reservation against another device or a recorder writing the same name. Use a dedicated directory when independent writers share a destination.
+
+> **Reverse proxy note**: If large video uploads fail with `HTTP 413` behind Nginx/Caddy, check both your HA version’s upload limit and the proxy limit (Nginx `client_max_body_size`; Caddy `request_body max_size`).
 
 ### Missed-Recording & Error Watchdog (`watchdog`)
 
@@ -222,6 +227,7 @@ watchdog:
   enabled: true
   timeout_hours: 24
   stale_entity: binary_sensor.door_lock_recording_stale
+  mount_error_entity: binary_sensor.door_lock_recording_mount_error
   error_entity: input_text.door_lock_last_error
   toggle_entity: input_boolean.door_lock_watchdog_enabled
 ```
@@ -231,6 +237,7 @@ watchdog:
 | `watchdog.enabled` | boolean | `false` | Enable the watchdog status banner. |
 | `watchdog.timeout_hours` | number | `24` | Frontend fallback threshold (hours) based on the latest dated item. |
 | `watchdog.stale_entity` | string | - | Optional backend `binary_sensor` indicating stale recordings. |
+| `watchdog.mount_error_entity` | string | - | Optional mount-error sensor. An `on` transition shows the access warning immediately. |
 | `watchdog.error_entity` | string | - | Optional `input_text` entity holding the latest automation error summary. |
 | `watchdog.toggle_entity` | string | - | Optional `input_boolean` master switch entity (hides banner when `off`). |
 
@@ -241,7 +248,7 @@ See [`docs/ha-watchdog-package.yaml`](docs/ha-watchdog-package.yaml) for a ready
 ## Notes
 
 - `media-source://` items need `resolve_media` URLs. The card resolves the main preview first, then resolves thumbnails only when they enter the scroll viewport or are selected.
-- Recursive sources with `maximum_files` stop traversing once enough sorted media has been collected instead of expanding the complete directory tree.
+- For descending date-folder sources, the latest dated candidates compete with root-level fallback files before the display limit is applied. At the dated-folder cutoff, it also checks the preceding `date_search_adjacent_days` days (default: 1), so an after-midnight file in yesterday’s folder still competes. Non-date branches are checked by filename, not directory traversal order. If folder dates may be wrong by more than the configured window, set `parsed_date_sort: true` with an appropriate `file_name_format` for a full comparison. Parsed-date and random ordering collect candidates before applying per-source or total limits; on a large library these modes may browse more metadata.
 - If a recorder stores after-midnight files in the previous day's folder, the default adjacent-folder search still assigns them to the date parsed from their filenames.
 - The manual reload action clears both directory and temporary URL caches.
 - Temporary media URLs are cached for less than the Home Assistant resolve expiration window.

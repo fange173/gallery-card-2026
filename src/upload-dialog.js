@@ -1,4 +1,4 @@
-import { html } from "lit-element";
+import { html } from "lit-element/lit-element.js";
 import dayjs from "dayjs";
 
 const INVALID_FILENAME_CHARS_RE = /[/\\:*?"<>|]/g;
@@ -67,107 +67,109 @@ export function inferDateFromFile(file, fileNameFormat, lockedDate) {
   return parsed;
 }
 
-/**
- * Build a unique target filename following fileNameFormat, optional note, and original extension.
- */
-export function buildTargetFileName(dateStr, timeStr, fileNameFormat, originalName, note, usedNames) {
-  const dotIndex = String(originalName || "").lastIndexOf(".");
-  const ext = dotIndex > 0 ? originalName.slice(dotIndex).toLowerCase() : "";
-  const format = fileNameFormat || "YYYYMMDDHHmmss";
-  const cleanNote = sanitizeNote(note);
-  const suffix = cleanNote ? `_${cleanNote}` : "";
+/** Choose a suffix rather than moving the recording timestamp (including across midnight). */
+function uniqueName(name, names) {
+  if (!names.has(name.toLowerCase())) return name;
+  const dot = name.lastIndexOf(".");
+  const base = dot > 0 ? name.slice(0, dot) : name;
+  const ext = dot > 0 ? name.slice(dot) : "";
+  let sequence = 1;
+  let candidate;
 
-  let dt = dayjs(`${dateStr} ${timeStr}`, ["YYYY-MM-DD HH:mm:ss", "YYYY-MM-DD HH:mm"], false);
-
-  if (!dt.isValid()) dt = dayjs();
-
-  const initialFormatted = dt.format(format);
-  let candidate = `${initialFormatted}${suffix}${ext}`;
-
-  if (usedNames && usedNames.has(candidate)) {
-    const canIncrementSeconds = dt.add(1, "second").format(format) !== initialFormatted;
-    let resolved = false;
-
-    if (canIncrementSeconds) {
-      for (let attempt = 0; attempt < 60; attempt++) {
-        dt = dt.add(1, "second");
-        candidate = `${dt.format(format)}${suffix}${ext}`;
-        if (!usedNames.has(candidate)) {
-          resolved = true;
-          break;
-        }
-      }
-    }
-
-    if (!resolved) {
-      let seq = 1;
-
-      do {
-        candidate = `${initialFormatted}${suffix}_${seq}${ext}`;
-        seq++;
-      } while (usedNames.has(candidate));
-    }
-  }
-
-  if (usedNames) usedNames.add(candidate);
-  return { fileName: candidate, dateObj: dt };
+  do {
+    candidate = `${base}_${sequence++}${ext}`;
+  } while (names.has(candidate.toLowerCase()));
+  return candidate;
 }
 
-/**
- * Compute target filenames and preview paths for all queued upload items.
- */
+export function isUploadPending(item) {
+  return Boolean(item && (!item.status || item.status === "pending" || item.status === "failed"));
+}
+
+export function uploadPath(directory, fileName) {
+  const base = directory.replace(/^media-source:\/\/media_source\//, "").replace(/\/+$/, "");
+
+  return base + " / " + fileName;
+}
+
 export function computeQueuePreview(items, uploadConfig) {
-  const usedNames = new Set();
-  const basePath = String(uploadConfig?.target_path || "media-source://media_source/local").replace(/\/+$/, "");
-  const shortBase = basePath.replace(/^media-source:\/\/media_source\//, "") || "local";
-  const folderFormat = uploadConfig?.folder_format || "";
-  const fileNameFormat = uploadConfig?.file_name_format || "YYYYMMDDHHmmss";
+  const byDir = new Map();
+  const base = String(uploadConfig?.target_path || "media-source://media_source/local").replace(/\/+$/, "");
+  const namesIn = dir => {
+    if (!byDir.has(dir)) byDir.set(dir, new Set());
+    return byDir.get(dir);
+  };
 
-  return items.map(item => {
-    const { fileName, dateObj } = buildTargetFileName(
-      item.dateStr,
-      item.timeStr,
-      fileNameFormat,
-      item.file.name,
-      item.note,
-      usedNames
-    );
-    const folderName = folderFormat ? dateObj.format(folderFormat) : "";
-    const targetDir = folderName ? `${basePath}/${folderName}` : basePath;
-    const displayPath = folderName ? `${shortBase} / ${folderName} / ${fileName}` : `${shortBase} / ${fileName}`;
+  // The HA directory listing may lag just after a successful upload.
+  for (const item of items) {
+    if (item.target && ["done", "checked", "unknown", "active"].includes(item.status)) {
+      namesIn(item.target.dir).add(item.target.name.toLowerCase());
+    }
+  }
+  return items.map((item, index) => {
+    if (item.target && !isUploadPending(item)) {
+      return { ...item, index, targetFileName: item.target.name, displayPath: uploadPath(item.target.dir, item.target.name) };
+    }
+    const dt = dayjs(`${item.dateStr} ${item.timeStr}`, ["YYYY-MM-DD HH:mm:ss", "YYYY-MM-DD HH:mm"], true);
 
-    return {
-      ...item,
-      targetFileName: fileName,
-      folderName,
-      targetDir,
-      displayPath
-    };
+    if (!dt.isValid()) return { ...item, index, invalid: true, displayPath: "请填写有效日期和时间" };
+    const folderName = !item.forceRoot && uploadConfig?.folder_format ? dt.format(uploadConfig.folder_format) : "";
+    const targetDir = folderName ? base + "/" + folderName : base;
+    const name = item.file.name;
+    const dot = name.lastIndexOf(".");
+    const ext = dot > 0 ? name.slice(dot).toLowerCase() : "";
+    const timestamp = dt.format(uploadConfig?.file_name_format || "YYYYMMDDHHmmss");
+    const note = sanitizeNote(item.note);
+    const used = namesIn(targetDir);
+    const targetFileName = uniqueName(timestamp + (note ? "_" + note : "") + ext, used);
+
+    used.add(targetFileName.toLowerCase());
+    return { ...item, index, folderName, targetDir, targetFileName, displayPath: uploadPath(targetDir, targetFileName) };
   });
+}
+
+// HA WebSocket and auth methods have no AbortSignal parameter. Stop waiting immediately,
+// without letting a late reply create a directory or dispatch an upload after cancellation.
+async function preflight(signal, work) {
+  if (!signal) return work();
+  const stopped = () => new Error("已停止，未发送后续文件。");
+
+  if (signal.aborted) throw stopped();
+  let cancel;
+  const halted = new Promise((_, reject) => { cancel = () => reject(stopped()); });
+
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    return await Promise.race([work(), halted]);
+  } finally {
+    signal.removeEventListener("abort", cancel);
+  }
 }
 
 /**
  * Ensure target folder exists under target_path, calling mkdir_service if configured.
  */
-export async function ensureTargetDirectory(hass, basePath, folderName, mkdirService, forceRoot) {
+export async function ensureTargetDirectory(hass, basePath, folderName, mkdirService, signal) {
   const normalizedBase = basePath.replace(/\/+$/, "");
 
-  if (!folderName || forceRoot) return normalizedBase;
+  if (!folderName) return normalizedBase;
 
   const targetDir = `${normalizedBase}/${folderName}`;
 
   try {
-    const rootListing = await hass.callWS({
+    const rootListing = await preflight(signal, () => hass.callWS({
       type: "media_source/browse_media",
       media_content_id: normalizedBase
-    });
-    const exists = (rootListing?.children || []).some(
+    }));
+    if (!Array.isArray(rootListing?.children)) throw new Error("未返回目录清单");
+    const exists = rootListing.children.some(
       child => child.media_class === "directory" && String(child.title || "").replace(/\/$/, "") === folderName
     );
 
     if (exists) return targetDir;
-  } catch {
-    // Proceed to mkdir_service or direct check below if root browse fails.
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    throw new Error("无法核对上传目录，本次未上传。请检查连接或媒体源后重试。");
   }
 
   if (!mkdirService || !mkdirService.includes(".")) {
@@ -180,9 +182,10 @@ export async function ensureTargetDirectory(hass, basePath, folderName, mkdirSer
   const [domain, service] = mkdirService.split(".", 2);
 
   try {
-    await hass.callService(domain, service, { folder: folderName });
+    await preflight(signal, () => hass.callService(domain, service, { folder: folderName }));
     return targetDir;
   } catch (err) {
+    if (signal?.aborted) throw err;
     const error = new Error(`创建目录「${folderName}」失败（${err?.message || "未知错误"}），可检查 shell_command 配置或改用根目录上传。`);
 
     error.canFallbackToRoot = true;
@@ -193,42 +196,53 @@ export async function ensureTargetDirectory(hass, basePath, folderName, mkdirSer
 /**
  * Check target directory via browse_media and avoid overwriting existing files on disk.
  */
-export async function resolveUniqueFileName(hass, mediaContentId, desiredFileName) {
+export async function resolveUniqueFileName(hass, mediaContentId, desiredFileName, reserved = [], signal) {
+  let listing;
+
   try {
-    const listing = await hass.callWS({
-      type: "media_source/browse_media",
-      media_content_id: mediaContentId
-    });
-    const existing = new Set(
-      (listing?.children || [])
-        .filter(child => child.media_class !== "directory")
-        .map(child => String(child.title || "").toLowerCase())
-    );
-
-    if (!existing.has(desiredFileName.toLowerCase())) return desiredFileName;
-
-    const dotIndex = desiredFileName.lastIndexOf(".");
-    const base = dotIndex > 0 ? desiredFileName.slice(0, dotIndex) : desiredFileName;
-    const ext = dotIndex > 0 ? desiredFileName.slice(dotIndex) : "";
-    let seq = 1;
-    let candidate = `${base}_${seq}${ext}`;
-
-    while (existing.has(candidate.toLowerCase())) {
-      seq++;
-      candidate = `${base}_${seq}${ext}`;
-    }
-    return candidate;
-  } catch {
-    return desiredFileName;
+    listing = await preflight(signal, () => hass.callWS({ type: "media_source/browse_media", media_content_id: mediaContentId }));
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    throw new Error("无法核对目标目录的同名文件，本次未上传。请检查连接后重试。");
   }
+  if (!Array.isArray(listing?.children)) throw new Error("目标目录未返回文件清单，本次未上传。");
+  const existing = new Set(reserved.map(name => name.toLowerCase()));
+
+  for (const child of listing.children) {
+    if (child.title) existing.add(String(child.title).toLowerCase());
+    // Some HA listings use an extensionless display title, but keep the filename in the ID.
+    const basename = String(child.media_content_id || "").replace(/\/+$/, "").split("/").pop();
+
+    if (basename) {
+      existing.add(basename.toLowerCase());
+      try { existing.add(decodeURIComponent(basename).toLowerCase()); } catch { /* Keep literal filename. */ }
+    }
+  }
+  return uniqueName(desiredFileName, existing);
+}
+
+/** A valid media-source receipt takes precedence over the requested directory and filename. */
+export function confirmedTarget(response, requested) {
+  try {
+    const id = JSON.parse(response)?.media_content_id;
+    const prefix = "media-source://media_source/";
+
+    if (typeof id === "string" && id.startsWith(prefix) && !/[?#\r\n]/.test(id)) {
+      const parts = id.slice(prefix.length).split("/").map(decodeURIComponent);
+      const valid = parts.length >= 2 && parts.every(part => part && !part.includes("/") && !part.includes("\\") && part !== "." && part !== "..");
+
+      if (valid) return { dir: id.slice(0, id.lastIndexOf("/")), name: parts.at(-1), reported: true };
+    }
+  } catch { /* Older HA versions can acknowledge with an empty or non-JSON body. */ }
+  return requested;
 }
 
 /**
  * Upload a single file to Home Assistant local media_source using XHR with progress and token refresh.
  */
-export async function uploadFileToHA({ hass, file, targetFileName, mediaContentId, onProgress, registerXhr }) {
+export async function uploadFileToHA({ hass, file, targetFileName, mediaContentId, onProgress, registerXhr, signal }) {
   if (hass?.auth?.expired && typeof hass.auth.refreshAccessToken === "function") {
-    await hass.auth.refreshAccessToken();
+    await preflight(signal, () => hass.auth.refreshAccessToken());
   }
 
   const token = hass?.auth?.data?.access_token;
@@ -258,6 +272,29 @@ export async function uploadFileToHA({ hass, file, targetFileName, mediaContentI
 
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300) {
+        const type = xhr.getResponseHeader?.("Content-Type") || "";
+        const reply = String(xhr.responseText || "").trim();
+
+        if (xhr.status === 202) {
+          uncertain("服务器已受理请求，尚未确认保存");
+          return;
+        }
+        if (/text\/html/i.test(type) || /^\s*<(?:!doctype html|html)\b/i.test(reply)) {
+          uncertain("服务器返回的是网页，而非上传回执");
+          return;
+        }
+        if (reply && (/json/i.test(type) || reply.startsWith("{") || reply.startsWith("["))) {
+          let result;
+
+          try { result = JSON.parse(reply); } catch {
+            uncertain("服务器未返回完整的上传回执");
+            return;
+          }
+          if (result?.success === false || result?.error || result?.detail) {
+            uncertain("服务器没有确认保存成功");
+            return;
+          }
+        }
         resolve(xhr.responseText);
         return;
       }
@@ -275,11 +312,17 @@ export async function uploadFileToHA({ hass, file, targetFileName, mediaContentI
       } catch {
         // Keep HTTP status text when response body is not JSON.
       }
-      reject(new Error(`上传失败（HTTP ${xhr.status}）：${detail}`));
+      const error = new Error(`上传失败（HTTP ${xhr.status}）：${detail}`);
+
+      error.unconfirmed = xhr.status >= 500 || xhr.status === 408 || xhr.status === 0;
+      reject(error);
     };
 
-    xhr.onerror = () => reject(new Error("网络异常，上传中断，请检查连接后重试。"));
-    xhr.onabort = () => reject(new Error("UPLOAD_ABORTED"));
+    const uncertain = message => reject(Object.assign(new Error(message), { unconfirmed: true }));
+
+    xhr.onerror = () => uncertain("网络中断，未收到上传回执");
+    xhr.ontimeout = () => uncertain("等待上传回执超时");
+    xhr.onabort = () => uncertain("已中止传输，未收到上传回执");
     xhr.send(formData);
   });
 }
@@ -291,21 +334,40 @@ function formatFileSize(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-/**
- * Render the upload <dialog> inside the card's Shadow DOM.
- */
+function renderUploadPath(item) {
+  if (!item.target && item.invalid) return html`<span>${item.displayPath}</span>`;
+  const target = item.target || { dir: item.targetDir, name: item.targetFileName };
+  const label = !item.target ? "预计目标：" : item.status === "checked" ? "手动确认：" :
+    item.status !== "done" ? "尝试目标：" : target.reported ? "已保存到：" : "提交目标（未回传文件名）：";
+  const dir = target.dir.replace(/^media-source:\/\/media_source\//, "");
+  const dot = target.name.lastIndexOf(".");
+  const shortExtension = dot > 0 && target.name.length - dot <= 12;
+
+  return html`<span class="upload-path">${label}${dir} / <bdi class="upload-path-name">${shortExtension ?
+    html`${target.name.slice(0, dot)}<span class="upload-extension">${target.name.slice(dot)}</span>` : target.name}</bdi></span>`;
+}
+
+const uploadStatus = {
+  pending: "待上传", active: "上传中", done: "已上传", failed: "未完成", unknown: "结果待核对", checked: "已手动核对"
+};
+
 export function renderUploadDialog(card) {
   const state = card._uploadState;
-  const uploadConfig = card.config?.upload || {};
-  const previews = state.open ? computeQueuePreview(state.items, uploadConfig) : [];
-  const accept = uploadConfig.accept || "video/*,image/*";
+  const cfg = card.config?.upload || {};
+  const previews = state.open ? computeQueuePreview(state.items, cfg) : [];
+  const sendable = previews.filter(isUploadPending).length;
+  const confirmed = previews.filter(row => row.status === "done" || row.status === "checked").length;
+  const uncertain = previews.filter(row => row.status === "unknown").length;
+  const hasAttempts = previews.some(row => row.status && row.status !== "pending");
+  const globalError = state.error && !previews.some(row => row.detail === state.error);
   const maxDate = dayjs().format("YYYY-MM-DD");
 
   return html`
-    <dialog class="upload-dialog" @close="${card._handleUploadDialogClosed}" @cancel="${card._handleUploadDialogCancel}">
+    <dialog class="upload-dialog" aria-labelledby="gallery-upload-title"
+      @close="${card._handleUploadDialogClosed}" @cancel="${card._handleUploadDialogCancel}">
       ${state.open ? html`
         <div class="dialog-header">
-          <div class="dialog-title">
+          <div class="dialog-title" id="gallery-upload-title">
             <ha-icon icon="mdi:cloud-upload-outline"></ha-icon>
             <span>补传漏录视频 / 图片</span>
           </div>
@@ -315,90 +377,89 @@ export function renderUploadDialog(card) {
         </div>
 
         <div class="dialog-body">
-          <div class="dropzone ${state.dragOver ? "drag-over" : ""}"
-            @click="${() => card.shadowRoot?.querySelector(".upload-file-input")?.click()}"
-            @dragover="${card._handleUploadDragOver}"
-            @dragleave="${card._handleUploadDragLeave}"
-            @drop="${card._handleUploadDrop}">
-            <ha-icon icon="mdi:file-video-outline"></ha-icon>
-            <div class="dropzone-text">点击选择或拖拽视频 / 图片到此处</div>
-            <div class="dropzone-hint">支持批量选择，自动按规则命名并检测同名冲突</div>
-            <input type="file" class="upload-file-input" multiple accept="${accept}" @change="${card._handleUploadFileSelect}" hidden>
+          <div @dragover="${card._handleUploadDragOver}" @dragleave="${card._handleUploadDragLeave}" @drop="${card._handleUploadDrop}">
+            <button type="button" class="dropzone ${state.dragOver ? "drag-over" : ""}" ?disabled=${state.uploading}
+              @click="${() => card.shadowRoot?.querySelector(".upload-file-input")?.click()}">
+              <ha-icon icon="mdi:file-video-outline"></ha-icon>
+              <span class="dropzone-text">${state.uploading ? "上传期间不能追加文件" : "点击选择或拖拽视频 / 图片到此处"}</span>
+              <span class="dropzone-hint">支持批量选择，上传前检查目标目录的同名文件</span>
+            </button>
+            <input type="file" class="upload-file-input" multiple accept="${cfg.accept || "video/*,image/*"}"
+              ?disabled=${state.uploading} @change="${card._handleUploadFileSelect}" hidden>
           </div>
 
-          ${previews.length > 0 ? html`
+          ${previews.length ? html`
+            <div class="upload-summary" role="status">
+              <strong>${hasAttempts ? "补传结果清单" : "待上传清单"}</strong>
+              <span>共 ${previews.length} 项 · 已确认 ${confirmed} 项${uncertain ? " · 待核对 " + uncertain + " 项" : ""}</span>
+            </div>
             <div class="upload-queue">
               ${previews.map((item, idx) => html`
-                <div class="upload-item">
+                <section class="upload-item" data-status="${item.status || "pending"}">
                   <div class="upload-item-head">
                     <ha-icon icon="${item.file.type?.startsWith("image/") ? "mdi:image-outline" : "mdi:video-outline"}"></ha-icon>
                     <span class="upload-item-name" title="${item.file.name}">${item.file.name}</span>
                     <span class="upload-item-size">${formatFileSize(item.file.size)}</span>
-                    ${!state.uploading ? html`
-                      <button type="button" class="icon-button small" @click="${() => card._removeUploadItem(idx)}" aria-label="移除" title="移除">
+                    ${!state.uploading && isUploadPending(item) ? html`
+                      <button type="button" class="icon-button small" @click="${() => card._removeUploadItem(idx)}" aria-label="从待上传清单移除" title="从清单移除">
                         <ha-icon icon="mdi:close"></ha-icon>
-                      </button>
-                    ` : html``}
+                      </button>` : ""}
                   </div>
-                  <div class="upload-item-fields">
-                    <label class="field-group">
-                      <span>日期</span>
-                      <input type="date" max="${maxDate}" .value="${item.dateStr}" ?disabled=${state.uploading}
-                        @change="${e => card._updateUploadItem(idx, { dateStr: e.target.value })}">
-                    </label>
-                    <label class="field-group">
-                      <span>时间</span>
-                      <input type="time" step="1" .value="${item.timeStr}" ?disabled=${state.uploading}
-                        @change="${e => card._updateUploadItem(idx, { timeStr: e.target.value })}">
-                    </label>
-                    <label class="field-group field-note">
-                      <span>备注（选填）</span>
-                      <input type="text" placeholder="如：快递" maxlength="24" .value="${item.note}" ?disabled=${state.uploading}
-                        @input="${e => card._updateUploadItem(idx, { note: e.target.value })}">
-                    </label>
-                  </div>
+                  <span class="upload-item-status">${uploadStatus[item.status] || uploadStatus.pending}</span>
+                  ${isUploadPending(item) ? html`
+                    <div class="upload-item-fields">
+                      <label class="field-group">日期
+                        <input type="date" max="${maxDate}" .value="${item.dateStr}" ?disabled=${state.uploading}
+                          @change="${e => card._updateUploadItem(idx, { dateStr: e.target.value })}">
+                      </label>
+                      <label class="field-group">时间
+                        <input type="time" step="1" .value="${item.timeStr}" ?disabled=${state.uploading}
+                          @change="${e => card._updateUploadItem(idx, { timeStr: e.target.value })}">
+                      </label>
+                      <label class="field-group field-note">备注（选填）
+                        <input type="text" maxlength="24" placeholder="如：快递" .value="${item.note}" ?disabled=${state.uploading}
+                          @input="${e => card._updateUploadItem(idx, { note: e.target.value })}">
+                      </label>
+                    </div>` : ""}
                   <div class="upload-item-preview">
                     <ha-icon icon="mdi:folder-arrow-right-outline"></ha-icon>
-                    <span>${state.forceRoot ? item.displayPath.replace(` / ${item.folderName} / `, " / ") : item.displayPath}</span>
+                    ${renderUploadPath(item)}
                   </div>
-                </div>
-              `)}
-            </div>
-          ` : html``}
+                  ${item.detail ? html`<div class="upload-error" role="alert">
+                    <div class="upload-error-content">
+                      <small class="upload-item-detail">${item.detail}</small>
+                      ${state.canFallbackToRoot && item.detail === state.error ? html`
+                        <button type="button" class="btn-secondary small" @click="${card._retryUploadToRoot}">剩余文件改传根目录</button>` : ""}
+                    </div>
+                  </div>` : ""}
+                  ${item.status === "unknown" && !state.uploading ? html`
+                    <div class="upload-reconcile">
+                      <button type="button" class="btn-secondary small" @click="${() => card._resolveUploadUncertainty(idx, true)}">已在目标找到，不重传</button>
+                      <button type="button" class="btn-secondary small" @click="${() => card._resolveUploadUncertainty(idx, false)}">已核对未保存，重新排队</button>
+                    </div>` : ""}
+                </section>`)}
+            </div>` : ""}
 
           ${state.uploading ? html`
             <div class="upload-progress-box">
-              <div class="upload-progress-label">正在上传 (${state.completedCount + 1}/${previews.length})：${state.currentProgress}%</div>
-              <div class="upload-progress-track">
-                <div class="upload-progress-fill" style="width: ${state.currentProgress}%"></div>
-              </div>
-            </div>
-          ` : html``}
-
-          ${state.error ? html`
-            <div class="upload-error" role="alert">
-              <ha-icon icon="mdi:alert-circle-outline"></ha-icon>
-              <div class="upload-error-content">
-                <div>${state.error}</div>
-                ${state.canFallbackToRoot && !state.forceRoot ? html`
-                  <button type="button" class="btn-secondary small" @click="${card._retryUploadToRoot}">改用根目录上传</button>
-                ` : html``}
-              </div>
-            </div>
-          ` : html``}
+              <div class="upload-progress-label">${state.cancelling ? "正在停止" : "本次上传"} (${state.attempt}/${state.attemptTotal})：${state.currentProgress}%</div>
+              <div class="upload-progress-track"><div class="upload-progress-fill" style="width: ${state.currentProgress}%"></div></div>
+            </div>` : ""}
+          ${globalError ? html`<div class="upload-error" role="alert">${state.error}</div>` : ""}
+          ${state.notice ? html`<p role="status">${state.notice}</p>` : ""}
         </div>
 
         <div class="dialog-footer">
           ${state.uploading ? html`
-            <button type="button" class="btn-secondary" @click="${card._cancelActiveUpload}">取消上传</button>
+            <button type="button" class="btn-secondary" @click="${card._cancelActiveUpload}" ?disabled=${state.cancelling}>停止本次上传</button>
           ` : html`
-            <button type="button" class="btn-secondary" @click="${card._closeUploadDialog}">取消</button>
-            <button type="button" class="btn-primary" ?disabled=${previews.length === 0} @click="${card._startUpload}">
-              开始上传${previews.length > 0 ? ` (${previews.length})` : ""}
-            </button>
+            <button type="button" class="btn-secondary" @click="${card._closeUploadDialog}">${hasAttempts ? "关闭清单" : "取消"}</button>
+            ${sendable ? html`<button type="button" class="btn-primary" @click="${card._startUpload}">
+              ${hasAttempts ? "上传剩余项" : "开始上传"} (${sendable})
+            </button>` : ""}
           `}
         </div>
-      ` : html``}
+      ` : ""}
     </dialog>
   `;
 }

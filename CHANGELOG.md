@@ -2,6 +2,9 @@
 
 ### Improvements
 
+* Restore mount-error banners and rank dated recordings alongside root-level fallback uploads before limiting the gallery.
+* Keep per-file upload receipts, retry only outstanding items, and require manual reconciliation when a response is inconclusive.
+
 * Resolve media URLs only for visible or selected items instead of processing the full gallery in the background.
 * Stop recursive browsing at the configured media limit, batch visible URL updates, and add bounded directory/URL caches.
 * Add compact title and reload controls, explicit loading/error states, and keyboard-accessible thumbnails.
