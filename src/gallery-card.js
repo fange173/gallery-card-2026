@@ -124,7 +124,9 @@ class GalleryCard extends LitElement {
     const infoBarInStage = this.config.menu_alignment === "hidden";
     const sourceErrors = this.errors.length || this._deleteNotice ? html`<div class="error-list" role="status">
       ${this._deleteNotice ? html`<div class="operation-note"><span>${this._deleteNotice}</span><button type="button" class="icon-button small" aria-label="关闭操作提示" @click="${() => { this._deleteNotice = ""; }}">×</button></div>` : html`` }
-      ${this.errors.map(error => html`<hui-warning>${error}</hui-warning>`)}
+      ${this.errors.length && resources.length && !this._staleListing ?
+        html`<details class="partial-error"><summary>部分媒体未能读取</summary>${this.errors.map(error => html`<hui-warning>${error}</hui-warning>`)}</details>` :
+        this.errors.map(error => html`<hui-warning>${error}</hui-warning>`)}
       ${this.errors.length && resources.length && !this.config.show_reload ? html`<button type="button" class="empty-action" @click="${this._reloadResources}">重试读取媒体</button>` : html``}
     </div>` : html``;
 
@@ -210,6 +212,15 @@ class GalleryCard extends LitElement {
     const total = (this.resources || []).length;
     const hasMedia = !this._isLoading && Boolean(resource);
     const caption = hasMedia ? this._getResourceTitle(resource) : "";
+    const tools = html`
+          ${hasMedia ? this._renderDownloadButton(resource) : html``}
+          ${hasMedia && this._canDelete(resource) ? html`<button type="button" class="icon-button danger" @click="${() => this._openDeleteConfirm(resource)}" aria-label="删除录像" title="删除录像">
+            <ha-icon icon="mdi:delete-outline"></ha-icon>
+          </button>` : html``}
+          ${this._canUpload() ? html`<button type="button" class="icon-button" @click="${() => this._openUploadDialog()}" aria-label="补传录像" title="补传录像">
+            <ha-icon icon="mdi:upload"></ha-icon>
+          </button>` : html``}
+    `;
     const relativeTime = hasMedia && resource.date ? this._formatRelativeTime(resource.date) : "";
 
     return html`
@@ -224,13 +235,11 @@ class GalleryCard extends LitElement {
           ${hasMedia && total > 1 && this._hasSlideshowTimer() ? html`<button type="button" class="icon-button" @click="${this._toggleSlideshow}" aria-pressed="${this._slideshowRunning ? "true" : "false"}" aria-label="${this._slideshowRunning ? "暂停幻灯片" : "继续幻灯片"}" title="${this._slideshowRunning ? "暂停幻灯片" : "继续幻灯片"}">
             <ha-icon icon="${this._slideshowRunning ? "mdi:pause-box-outline" : "mdi:play-box-multiple-outline"}"></ha-icon>
           </button>` : html``}
-          ${hasMedia ? this._renderDownloadButton(resource) : html``}
-          ${hasMedia && this._canDelete(resource) ? html`<button type="button" class="icon-button danger" @click="${() => this._openDeleteConfirm(resource)}" aria-label="删除录像" title="删除录像">
-            <ha-icon icon="mdi:delete-outline"></ha-icon>
-          </button>` : html``}
-          ${this._canUpload() ? html`<button type="button" class="icon-button" @click="${() => this._openUploadDialog()}" aria-label="补传录像" title="补传录像">
-            <ha-icon icon="mdi:upload"></ha-icon>
-          </button>` : html``}
+          <div class="media-tools">${tools}</div>
+          ${this._canUpload() || (hasMedia && resource.url && !resource.isHass && !resource.pendingAuth) ? html`<details class="compact-tools">
+            <summary aria-label="更多操作"><ha-icon icon="mdi:dots-horizontal"></ha-icon></summary>
+            <div @click="${e => { e.currentTarget.parentElement.open = false; }}">${tools}</div>
+          </details>` : ""}
           ${hasMedia ? html`<button type="button" class="icon-button" @click="${() => this._openViewer()}" aria-label="全屏查看" title="全屏查看">
             <ha-icon icon="mdi:fullscreen"></ha-icon>
           </button>` : html``}
@@ -464,7 +473,7 @@ class GalleryCard extends LitElement {
     const current = this.currentResourceIndex;
 
     return html`
-      <button type="button" id="strip${index}" class="strip-item ${index === current ? "selected" : ""}"
+      <button type="button" id="strip${index}" tabindex="${index === current ? 0 : -1}" class="strip-item ${index === current ? "selected" : ""}"
         @click="${() => this._handleStripClick(index)}"
         @pointerenter="${event => this._handleStripPointerEnter(event, index)}"
         @pointerdown="${event => this._handleStripPointerDown(event, index)}"
@@ -1365,7 +1374,7 @@ class GalleryCard extends LitElement {
     this._clearResolveCache();
     this._clearBrowseCache();
     this._previewErrorIndex = undefined;
-    this._loadResources(this._hass);
+    return this._loadResources(this._hass, true);
   }
 
   _clearBrowseCache() {
@@ -1441,19 +1450,27 @@ class GalleryCard extends LitElement {
     const eventTarget = event.composedPath()[0];
     const isEditableTarget = eventTarget?.isContentEditable || ["INPUT", "TEXTAREA", "SELECT", "VIDEO"].includes(eventTarget?.tagName);
 
+    if (!this._isModalOpen && event.composedPath().some(node => node !== this && node?.localName === "gallery-card")) return;
+    if (!this._isModalOpen && !this.shadowRoot.activeElement && ["ArrowUp", "ArrowDown"].includes(event.code)) return;
     if (event.defaultPrevented || isEditableTarget || (!this._isModalOpen && !this.matches(":hover") && !this.shadowRoot.activeElement)) return;
+
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    const move = delta => {
+      event.preventDefault();
+      this._selectResource(this.currentResourceIndex + delta);
+      if (eventTarget?.classList?.contains("strip-item"))
+        this.updateComplete.then(() => this.shadowRoot.getElementById(`strip${this.currentResourceIndex}`)?.focus({ preventScroll: true }));
+    };
 
     switch (event.code) {
       case "ArrowDown":
       case "ArrowRight": {
-        event.preventDefault();
-        this._selectResource(this.currentResourceIndex + 1);
+        move(1);
         break;
       }
       case "ArrowUp":
       case "ArrowLeft": {
-        event.preventDefault();
-        this._selectResource(this.currentResourceIndex - 1);
+        move(-1);
         break;
       }
       default:
@@ -1553,6 +1570,7 @@ class GalleryCard extends LitElement {
 
     const background = preserveSelection && !this._isLoading && Boolean(this.resources?.length);
     if (!background) {
+      this._staleListing = false;
       this._isLoading = true;
       this.currentResourceIndex = undefined;
       this.resources = [];
@@ -1694,8 +1712,23 @@ class GalleryCard extends LitElement {
         flatResources = flatResources.filter(resource => resource.isHass || fileCount++ < maximumFilesTotal);
       }
 
+      if (background && resources.length && resources.every(row => row.transient && row.error)) {
+        this._staleListing = true;
+        this.errors = ["连接中断，暂时显示上次的录像。"];
+        return;
+      }
+      this._staleListing = false;
       const previousKey = background ? this._getResourceKey(this._currentResource()) : "";
-      const index = previousKey ? Math.max(0, flatResources.findIndex(r => this._getResourceKey(r) === previousKey)) : 0;
+      const match = previousKey ? flatResources.findIndex(r => this._getResourceKey(r) === previousKey) : -1;
+      const index = match >= 0 ? match : background && flatResources.length ?
+        Math.min(this.currentResourceIndex ?? 0, flatResources.length - 1) : 0;
+      const playing = this._currentResource();
+
+      if (match >= 0 && playing?.url && flatResources[index].pendingAuth &&
+          !playing.resolveError && this._previewErrorIndex === undefined &&
+          this.shadowRoot?.querySelector("video[data-resource-key]:not(.lzy_video):not([hidden])")?.paused === false) {
+        flatResources[index] = { ...flatResources[index], url: playing.url, pendingAuth: false };
+      }
       this.resources = flatResources;
       this._cameraEntityIds = flatResources.filter(resource => resource.isHass).map(resource => resource.name);
       this.currentResourceIndex = index;
@@ -1868,6 +1901,8 @@ class GalleryCard extends LitElement {
       return {
         error: true,
         entity: mediaPath,
+        transient: ["TimeoutError", "NetworkError"].includes(error?.name) ||
+          ["connection_lost", "timeout"].includes(error?.code) || error?.status >= 500,
         message: error.message
       };
     }
@@ -2092,7 +2127,12 @@ class GalleryCard extends LitElement {
         const parsedDate = dayjs(fileDatePart, fileNameFormat);
 
         // An unparseable name keeps its filename caption instead of showing "Invalid Date".
-        if (parsedDate.isValid()) date = parsedDate;
+        if (parsedDate.isValid()) {
+          // Keep suffixes such as _1, but reject dates normalized into another day.
+          const stamp = parsedDate.format(fileNameFormat);
+
+          if (fileDatePart.startsWith(stamp)) date = parsedDate;
+        }
       }
 
       if (date && captionFormat) {
@@ -2271,7 +2311,7 @@ class GalleryCard extends LitElement {
   _canDelete(resource) {
     return Boolean(
       this._canUpload() &&
-      this.config?.upload?.allow_delete !== false &&
+      !this._staleListing && this.config?.upload?.allow_delete !== false &&
       resource &&
       !resource.isHass &&
       typeof resource.mediaContentId === "string" &&
@@ -2418,6 +2458,9 @@ class GalleryCard extends LitElement {
 
   _closeUploadDialog() {
     if (this._uploadState?.uploading) return;
+    const uncertain = this._uploadState.items.filter(item => item.status === "unknown");
+
+    if (uncertain.length && !window.confirm(`还有 ${uncertain.length} 项待核对。关闭会清空清单，建议先记下目标路径。仍要关闭吗？`)) return;
     this._discardUploadDialog();
   }
 
@@ -2435,7 +2478,8 @@ class GalleryCard extends LitElement {
   }
 
   _handleUploadDialogCancel(event) {
-    if (this._uploadState?.uploading) event.preventDefault();
+    event.preventDefault();
+    this._closeUploadDialog();
   }
 
   _handleUploadDragOver(event) {
@@ -2511,6 +2555,21 @@ class GalleryCard extends LitElement {
     this._uploadState = { ...this._uploadState, error: "", canFallbackToRoot: false };
   }
 
+  async _copyUploadTarget(target) {
+    const session = this._uploadSession;
+    const path = target.dir.replace(/\/+$/, "") + "/" + target.name;
+    let notice;
+
+    try {
+      await navigator.clipboard.writeText(path);
+      notice = "已复制目标路径";
+    } catch {
+      notice = "请手动复制：" + path;
+    }
+    if (session === this._uploadSession && this._uploadState.open)
+      this._uploadState = { ...this._uploadState, notice };
+  }
+
   _resolveUploadUncertainty(index, foundOnServer) {
     const item = this._uploadState.items[index];
 
@@ -2545,6 +2604,18 @@ class GalleryCard extends LitElement {
     const batch = computeQueuePreview(state.items, config).filter(isUploadPending);
 
     if (!batch.length) return;
+    const invalid = batch.find(item => item.invalid);
+
+    if (invalid) {
+      const error = `第 ${invalid.index + 1} 项：${invalid.displayPath}。本次未上传。`;
+      this._setUploadItem(invalid.index, { status: "failed", detail: error });
+      this._uploadState = { ...this._uploadState, error, canFallbackToRoot: false };
+      const field = this.shadowRoot?.querySelector(`.upload-item[data-index="${invalid.index}"] input[type=${invalid.invalidField}]`);
+
+      field?.focus();
+      field?.scrollIntoView({ block: "center" });
+      return;
+    }
     const run = { controller: new AbortController(), user: this._hass.user.id, config: JSON.stringify(config) };
     const signal = run.controller.signal;
     const check = () => {
@@ -2566,7 +2637,6 @@ class GalleryCard extends LitElement {
         active = item;
         this._setUploadItem(item.index, { status: "active", detail: "", target: null });
         this._uploadState = { ...this._uploadState, attempt: step + 1, currentProgress: 0 };
-        if (item.invalid) throw new Error("请先填写有效的日期和时间，本次未上传。");
         const dir = await ensureTargetDirectory(this._hass, config.target_path || "media-source://media_source/local", item.folderName, config.mkdir_service, signal);
 
         check();
@@ -3602,7 +3672,26 @@ class GalleryCard extends LitElement {
           overflow: visible;
         }
       }
+      .media-tools { display: contents; }
+      .compact-tools { display: none; }
+      .partial-error summary { cursor: pointer; padding: 8px; color: var(--gallery-text-secondary); }
+      .upload-item-preview[role="alert"] { color: var(--error-color, #ba3227); }
       @container gallery-card (max-width: 419px) {
+        .media-tools { display: none; }
+        .compact-tools { display: block; }
+        .compact-tools summary {
+          list-style: none; cursor: pointer; width: 36px; height: 38px;
+          display: grid; place-items: center;
+        }
+        .compact-tools summary::-webkit-details-marker { display: none; }
+        .compact-tools[open] > div {
+          display: flex; justify-content: flex-end; gap: 8px;
+          padding: 5px; border-radius: 12px; background: var(--gallery-surface);
+        }
+        .info-actions:has(.compact-tools[open]) { flex-wrap: wrap; }
+        ha-card[class] .info-bar:has(.compact-tools[open]) { flex-wrap: wrap; }
+        .compact-tools[open] { display: flex; align-items: center; }
+
         ha-card[class] .info-relative {
           display: none;
         }
@@ -4028,13 +4117,17 @@ class GalleryCard extends LitElement {
       }
       @media (max-width: 520px) {
         .upload-item-fields {
-          grid-template-columns: 1fr 1fr;
+          grid-template-columns: repeat(2, minmax(0, 1fr));
         }
         .upload-item-fields .field-note {
           grid-column: 1 / -1;
         }
       }
+      @media (max-width: 359px) {
+        .upload-item-fields { grid-template-columns: minmax(0, 1fr); }
+      }
       .field-group {
+        min-width: 0;
         display: flex;
         flex-direction: column;
         gap: 4px;
@@ -4042,6 +4135,8 @@ class GalleryCard extends LitElement {
         color: var(--gallery-text-secondary);
       }
       .field-group input {
+        min-width: 0;
+        min-height: 40px;
         box-sizing: border-box;
         width: 100%;
         padding: 6px 8px;

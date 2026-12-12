@@ -672,3 +672,64 @@ test("隐藏时间线不创建缩略图；日期筛选始终只呈现一组", t 
   c.render(); assert.deepEqual([dates,timelines],[1,0]);
   c.config.menu_alignment="right"; c.render(); assert.deepEqual([dates,timelines],[2,1]);
 });
+
+test("拒绝日期溢出，保留同秒后缀", t => {
+  const { c } = fixture(t);
+  const parse = name => c._createFileResource(name, "YYYYMMDDHHmmss").date;
+  assert.equal(parse("20260230000000.mp4"), "");
+  assert.equal(parse("20261211240000.mp4"), "");
+  assert.equal(parse("20261212000000_1.mp4").format("YYYY-MM-DD"), "2026-12-12");
+});
+
+test("上传超时后必须核对", async t => {
+  const { c, responses } = fixture(t);
+  responses.push(xhr => { assert.ok(xhr.timeout > 0); xhr.ontimeout(); });
+  c._addUploadFiles([file("photo.jpg")]);
+  await c._startUpload();
+  assert.equal(c._uploadState.items[0].status, "unknown");
+});
+
+test("未来日期在发送整批之前拦下，备注不能修正非法时间", async t => {
+  const {c,sent} = fixture(t);
+  c._addUploadFiles([file("first.jpg"),file("20990101010000.jpg")]);
+  await c._startUpload();
+  assert.equal(sent.length,0);
+  assert.match(c._uploadState.error,/第 2 项/);
+  assert.equal(c._uploadState.items[1].detail,c._uploadState.error);
+  c._updateUploadItem(1,{dateStr:"2024-03-01",timeStr:""});
+  await c._startUpload();
+  assert.match(c._uploadState.error,/请填写有效时间/);
+  assert.equal(sent.length,0);
+  assert.equal(c._createFileResource("20260230000000_20260302000000.mp4","YYYYMMDDHHmmss").date,"");
+  assert.ok(c._createFileResource("cam_20240301000000_1.mp4","YYYYMMDDHHmmss",5).date);
+});
+
+test("刷新时留在当前录像，移除后就近选择", async t => {
+  const { c, hass } = fixture(t, { reverse_sort:true });
+  const attrs = hass.states["sensor.fixture"].attributes;
+  attrs.file_list = ["a.jpg","b.jpg","c.jpg"];
+  await c._loadResources(hass);
+  c.currentResourceIndex = 1;
+  assert.equal(c._currentResource().name, "b");
+  attrs.file_list.push("d.jpg");
+  c._clearResolveCache = () => {};
+  await c._reloadResources();
+  assert.equal(c._currentResource().name, "b");
+  attrs.file_list = ["a.jpg","c.jpg","d.jpg"];
+  await c._reloadResources();
+  assert.equal(c.currentResourceIndex, 2);
+});
+
+test("仅临时故障可保留旧清单，不能据此删除", async t => {
+  const { c, hass } = fixture(t, { entity:base });
+  const old = { mediaContentId:base+"/clip.mp4",name:"clip" };
+  c.resources = [old];
+  c.currentResourceIndex = 0;
+  c._loadMediaResource = async () => ({error:true,transient:true});
+  await c._loadResources(hass,true);
+  assert.equal(c._currentResource(),old);
+  assert.equal(c._canDelete(old),false);
+  c._loadMediaResource = async () => ({error:true, message:"不可用",entity:base});
+  await c._loadResources(hass,true);
+  assert.deepEqual(c.resources,[]);
+});

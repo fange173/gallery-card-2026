@@ -112,7 +112,11 @@ export function computeQueuePreview(items, uploadConfig) {
     }
     const dt = dayjs(`${item.dateStr} ${item.timeStr}`, ["YYYY-MM-DD HH:mm:ss", "YYYY-MM-DD HH:mm"], true);
 
-    if (!dt.isValid()) return { ...item, index, invalid: true, displayPath: "请填写有效日期和时间" };
+    if (!dt.isValid()) {
+      const invalidField = dayjs(item.dateStr, "YYYY-MM-DD", true).isValid() ? "time" : "date";
+      return { ...item, index, invalid: true, invalidField, displayPath: invalidField === "time" ? "请填写有效时间" : "请填写有效日期" };
+    }
+    if (dt.isAfter(dayjs(), "day")) return { ...item, index, invalid: true, invalidField: "date", displayPath: "录像日期不能晚于今天" };
     const folderName = !item.forceRoot && uploadConfig?.folder_format ? dt.format(uploadConfig.folder_format) : "";
     const targetDir = folderName ? base + "/" + folderName : base;
     const name = item.file.name;
@@ -272,6 +276,7 @@ export async function uploadFileToHA({ hass, file, targetFileName, mediaContentI
 
     if (registerXhr) registerXhr(xhr);
     xhr.open("POST", "/api/media_source/local_source/upload", true);
+    xhr.timeout = 10 * 60 * 1000;
     xhr.setRequestHeader("Authorization", `Bearer ${token}`);
 
     xhr.upload.onprogress = event => {
@@ -385,7 +390,7 @@ export function renderUploadDialog(card) {
             </div>
             <div class="upload-queue">
               ${previews.map((item, idx) => html`
-                <section class="upload-item" data-status="${item.status || "pending"}">
+                <section class="upload-item" data-index="${idx}" data-status="${item.status || "pending"}">
                   <div class="upload-item-head">
                     <ha-icon icon="${item.file.type?.startsWith("image/") ? "mdi:image-outline" : "mdi:video-outline"}"></ha-icon>
                     <span class="upload-item-name" title="${item.file.name}">${item.file.name}</span>
@@ -399,11 +404,11 @@ export function renderUploadDialog(card) {
                   ${isUploadPending(item) ? html`
                     <div class="upload-item-fields">
                       <label class="field-group">日期
-                        <input type="date" max="${maxDate}" .value="${item.dateStr}" ?disabled=${state.uploading}
+                        <input type="date" aria-invalid="${item.invalidField === "date" ? "true" : "false"}" max="${maxDate}" .value="${item.dateStr}" ?disabled=${state.uploading}
                           @change="${e => card._updateUploadItem(idx, { dateStr: e.target.value })}">
                       </label>
                       <label class="field-group">时间
-                        <input type="time" step="1" .value="${item.timeStr}" ?disabled=${state.uploading}
+                        <input type="time" aria-invalid="${item.invalidField === "time" ? "true" : "false"}" step="1" .value="${item.timeStr}" ?disabled=${state.uploading}
                           @change="${e => card._updateUploadItem(idx, { timeStr: e.target.value })}">
                       </label>
                       <label class="field-group field-note">备注（选填）
@@ -411,11 +416,11 @@ export function renderUploadDialog(card) {
                           @input="${e => card._updateUploadItem(idx, { note: e.target.value })}">
                       </label>
                     </div>` : ""}
-                  <div class="upload-item-preview">
+                  <div class="upload-item-preview" role="${item.invalid ? "alert" : "presentation"}">
                     <ha-icon icon="mdi:folder-arrow-right-outline"></ha-icon>
-                    ${renderUploadPath(item)}
+                    ${item.invalid && item.detail && item.detail === state.error ? item.detail : renderUploadPath(item)}
                   </div>
-                  ${item.detail ? html`<div class="upload-error" role="alert">
+                  ${item.detail && !item.invalid ? html`<div class="upload-error" role="alert">
                     <div class="upload-error-content">
                       <small class="upload-item-detail">${item.detail}</small>
                       ${state.canFallbackToRoot && item.detail === state.error ? html`
@@ -424,6 +429,7 @@ export function renderUploadDialog(card) {
                   </div>` : ""}
                   ${item.status === "unknown" && !state.uploading ? html`
                     <div class="upload-reconcile">
+                      ${item.target ? html`<button type="button" class="btn-secondary small" @click="${() => card._copyUploadTarget(item.target)}">复制目标路径</button>` : ""}
                       <button type="button" class="btn-secondary small" @click="${() => card._resolveUploadUncertainty(idx, true)}">已在目标找到，不重传</button>
                       <button type="button" class="btn-secondary small" @click="${() => card._resolveUploadUncertainty(idx, false)}">已核对未保存，重新排队</button>
                     </div>` : ""}
