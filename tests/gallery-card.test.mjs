@@ -789,3 +789,18 @@ test("窄卡工具只在执行操作或按Escape时收起，焦点返回可见�
   assert.equal(tools.open, false);
   assert.equal(focused, 2);
 });
+
+test("时间线方向键切换时焦点跟随选择，回车不会跳回旧录像", async () => {
+  const c = { ...methods, updateComplete: Promise.resolve() };
+  const thumb = { classList:{ contains: name => name === "thumb" } };
+  let focused;
+  c.currentResourceIndex = 0;
+  c.matches = () => false;
+  c.shadowRoot = { activeElement:thumb, getElementById:id => ({ focus:() => { focused = id; } }) };
+  c._selectResource = index => { c.currentResourceIndex = index; };
+  c._keyNavigation({ composedPath:() => [thumb,c], code:"ArrowRight", preventDefault() {} });
+  await c.updateComplete;
+  assert.equal(focused, "resource1");
+  c._handleResourceKeydown({ key:"Enter", preventDefault() {} }, Number(focused.slice(8)));
+  assert.equal(c.currentResourceIndex, 1);
+});

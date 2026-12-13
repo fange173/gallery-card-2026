@@ -357,7 +357,7 @@ class GalleryCard extends LitElement {
       groupByDay && resource.date && !resource.isHass ? resource.date.format("HH:mm") : resource.caption;
 
     return html`
-      <figure id="resource${index}" class="thumb ${isSelected ? "selected" : ""}" @click="${() => this._selectResource(index)}" @keydown="${event => this._handleResourceKeydown(event, index)}" tabindex="0" role="button" aria-current="${isSelected ? "true" : "false"}" aria-label="${label}" title="${tooltip}">
+      <figure id="resource${index}" class="thumb ${isSelected ? "selected" : ""}" @click="${() => this._selectResource(index)}" @keydown="${event => this._handleResourceKeydown(event, index)}" tabindex="${isSelected ? 0 : -1}" role="button" aria-current="${isSelected ? "true" : "false"}" aria-label="${label}" title="${tooltip}">
         <div class="thumb-media">
           ${this._renderThumbnailMedia(resource, index)}
           ${isVideo ? html`<span class="video-badge"><ha-icon icon="mdi:play"></ha-icon>${showDuration ? html`<span class="duration">${duration || ""}</span>` : html``}</span>` : html``}
@@ -1485,8 +1485,11 @@ class GalleryCard extends LitElement {
     const move = delta => {
       event.preventDefault();
       this._selectResource(this.currentResourceIndex + delta);
-      if (eventTarget?.classList?.contains("strip-item"))
-        this.updateComplete.then(() => this.shadowRoot.getElementById(`strip${this.currentResourceIndex}`)?.focus({ preventScroll: true }));
+      const prefix = eventTarget?.classList?.contains("strip-item") ? "strip" :
+        eventTarget?.classList?.contains("thumb") ? "resource" : null;
+
+      if (prefix)
+        this.updateComplete.then(() => this.shadowRoot.getElementById(prefix + this.currentResourceIndex)?.focus({ preventScroll: true }));
     };
 
     switch (event.code) {
