@@ -773,3 +773,19 @@ test("全屏放大和触摸检查期间暂停自动切换，恢复原比例后�
   methods._doSlideShow.call(c);
   assert.equal(steps, 1);
 });
+
+test("窄卡工具只在执行操作或按Escape时收起，焦点返回可见入口", () => {
+  let focused = 0;
+  const tools = { open:true, querySelector: () => ({ focus: () => focused++ }) };
+  const event = { currentTarget:{ closest: () => tools }, preventDefault() {}, stopPropagation() {} };
+
+  methods._closeCompactTools({ ...event, type:"keydown", key:"Tab" });
+  assert.equal(tools.open, true);
+  methods._closeCompactTools({ ...event, type:"keydown", key:"Escape" });
+  assert.equal(tools.open, false);
+  assert.equal(focused, 1);
+  tools.open = true;
+  methods._closeCompactTools({ ...event, type:"click" });
+  assert.equal(tools.open, false);
+  assert.equal(focused, 2);
+});

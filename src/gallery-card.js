@@ -236,9 +236,9 @@ class GalleryCard extends LitElement {
             <ha-icon icon="${this._slideshowRunning ? "mdi:pause-box-outline" : "mdi:play-box-multiple-outline"}"></ha-icon>
           </button>` : html``}
           <div class="media-tools">${tools}</div>
-          ${this._canUpload() || (hasMedia && resource.url && !resource.isHass && !resource.pendingAuth) ? html`<details class="compact-tools">
+          ${this._canUpload() || (hasMedia && resource.url && !resource.isHass && !resource.pendingAuth) ? html`<details class="compact-tools" @keydown="${this._closeCompactTools}">
             <summary aria-label="更多操作"><ha-icon icon="mdi:dots-horizontal"></ha-icon></summary>
-            <div @click="${e => { e.currentTarget.parentElement.open = false; }}">${tools}</div>
+            <div @click="${{ capture: true, handleEvent: e => this._closeCompactTools(e) }}">${tools}</div>
           </details>` : ""}
           ${hasMedia ? html`<button type="button" class="icon-button" @click="${() => this._openViewer()}" aria-label="全屏查看" title="全屏查看">
             <ha-icon icon="mdi:fullscreen"></ha-icon>
@@ -249,6 +249,20 @@ class GalleryCard extends LitElement {
         </div>
       </div>
     `;
+  }
+
+  _closeCompactTools(event) {
+    if (event.type === "keydown" && event.key !== "Escape") return;
+    const tools = event.currentTarget.closest("details");
+
+    if (!tools?.open) return;
+    if (event.type === "keydown") {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+    tools.open = false;
+    // 弹窗关闭时，原操作按钮已收起，焦点应回到可见入口。
+    tools.querySelector("summary").focus({ preventScroll: true });
   }
 
   _renderDownloadButton(resource) {

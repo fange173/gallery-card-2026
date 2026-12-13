@@ -167,9 +167,9 @@ const e=window,t=e.ShadowRoot&&(void 0===e.ShadyCSS||e.ShadyCSS.nativeShadow)&&"
             <ha-icon icon="${this._slideshowRunning?"mdi:pause-box-outline":"mdi:play-box-multiple-outline"}"></ha-icon>
           </button>`:z``}
           <div class="media-tools">${o}</div>
-          ${this._canUpload()||i&&e.url&&!e.isHass&&!e.pendingAuth?z`<details class="compact-tools">
+          ${this._canUpload()||i&&e.url&&!e.isHass&&!e.pendingAuth?z`<details class="compact-tools" @keydown="${this._closeCompactTools}">
             <summary aria-label="更多操作"><ha-icon icon="mdi:dots-horizontal"></ha-icon></summary>
-            <div @click="${e=>{e.currentTarget.parentElement.open=!1}}">${o}</div>
+            <div @click="${{capture:!0,handleEvent:e=>this._closeCompactTools(e)}}">${o}</div>
           </details>`:""}
           ${i?z`<button type="button" class="icon-button" @click="${()=>this._openViewer()}" aria-label="全屏查看" title="全屏查看">
             <ha-icon icon="mdi:fullscreen"></ha-icon>
@@ -179,7 +179,7 @@ const e=window,t=e.ShadowRoot&&(void 0===e.ShadyCSS||e.ShadyCSS.nativeShadow)&&"
           </button>`:z``}
         </div>
       </div>
-    `}_renderDownloadButton(e){if(e.isHass||e.pendingAuth||!e.url)return z``;const t=e.extension?`${e.name}.${e.extension}`:e.name;return z`<a class="icon-button" href="${e.url}" download="${t}" target="_blank" rel="noopener" aria-label="下载" title="下载">
+    `}_closeCompactTools(e){if("keydown"===e.type&&"Escape"!==e.key)return;const t=e.currentTarget.closest("details");t?.open&&("keydown"===e.type&&(e.preventDefault(),e.stopPropagation()),t.open=!1,t.querySelector("summary").focus({preventScroll:!0}))}_renderDownloadButton(e){if(e.isHass||e.pendingAuth||!e.url)return z``;const t=e.extension?`${e.name}.${e.extension}`:e.name;return z`<a class="icon-button" href="${e.url}" download="${t}" target="_blank" rel="noopener" aria-label="下载" title="下载">
       <ha-icon icon="mdi:download"></ha-icon>
     </a>`}_renderDateChips(){if(!this.config.enable_date_search)return z``;const e=we().startOf("day"),t=this._isDateFiltered&&this.selectedDate?we(this.selectedDate):void 0,i=Boolean(t?.isSame(e,"day")),r=Boolean(t?.isSame(e.subtract(1,"day"),"day")),o=Boolean(t)&&!i&&!r,s=(e,t,i)=>z`<button type="button" class="chip ${t?"active":""}" aria-pressed="${t?"true":"false"}" @click="${()=>this._setDateFilter(i)}">${e}</button>`,a=we().format("YYYY-MM-DD"),n=this._formatDateForInput(this.selectedDate);return z`
       <div class="date-chips" role="toolbar" aria-label="按日期筛选">
