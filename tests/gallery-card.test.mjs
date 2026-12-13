@@ -817,3 +817,26 @@ test("双指缩放后抬起一指不触发预览翻页，新单指滑动仍然�
   c._handleTouchMove(touch(100));
   assert.equal(c.currentResourceIndex, 1);
 });
+
+test("全屏缩回原图后剩余手指滑动不翻页，意外丢失捕获不阻塞下次手势", t => {
+  const { c } = fixture(t);
+  const stage = { classList: { remove() {}, add() {} }, setPointerCapture() {} };
+  const point = (pointerId, clientX) => ({ currentTarget:stage, target:{ closest: () => null }, pointerId, clientX, clientY:120 });
+  c._viewerPointers = new Map();
+  c._zoom = { scale:1, x:0, y:0 };
+  let changes = 0;
+  c._selectResource = () => changes++;
+  c._handleViewerPointerDown(point(1, 250));
+  c._handleViewerPointerDown(point(2, 30));
+  c._handleViewerPointerUp(point(2, 30));
+  c._handleViewerPointerMove(point(1, 100));
+  c._handleViewerPointerUp(point(1, 100));
+  assert.equal(changes, 0);
+  for (const type of ["lostpointercapture", "pointerup"]) {
+    c._handleViewerPointerDown(point(1, 250));
+    c._handleViewerPointerMove(point(1, 100));
+    c._handleViewerPointerUp({ ...point(1, 100), type });
+    assert.equal(c._viewerPointers.size, 0);
+    assert.equal(changes, type === "pointerup" ? 1 : 0);
+  }
+});

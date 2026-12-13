@@ -422,6 +422,7 @@ class GalleryCard extends LitElement {
             @pointermove="${this._handleViewerPointerMove}"
             @pointerup="${this._handleViewerPointerUp}"
             @pointercancel="${this._handleViewerPointerUp}"
+            @lostpointercapture="${this._handleViewerPointerUp}"
             @wheel="${this._handleViewerWheel}"
             @click="${this._handleViewerStageClick}">
             <div class="zoom-layer">${this._renderViewerMedia(resource)}</div>
@@ -1289,7 +1290,7 @@ class GalleryCard extends LitElement {
   _handleViewerPointerUp(event) {
     if (!this._viewerPointers.has(event.pointerId)) return;
 
-    if (event.type === "pointercancel") {
+    if (event.type === "pointercancel" || event.type === "lostpointercapture") {
       this._clearViewerGesture(event.currentTarget);
       return;
     }
@@ -1300,7 +1301,7 @@ class GalleryCard extends LitElement {
       // One finger lifted after a pinch: continue as a pan from the remaining finger.
       const [remaining] = [...this._viewerPointers.values()];
 
-      this._viewerGesture = { startX: remaining.x, startY: remaining.y, originX: this._zoom.x, originY: this._zoom.y, moved: true };
+      this._viewerGesture = { panOnly: true, startX: remaining.x, startY: remaining.y, originX: this._zoom.x, originY: this._zoom.y, moved: true };
       return;
     }
 
@@ -1309,7 +1310,7 @@ class GalleryCard extends LitElement {
     if (!gesture) return;
 
     if (gesture.moved) this._suppressViewerClickUntil = Date.now() + 400;
-    if (gesture.pinch) return;
+    if (gesture.pinch || gesture.panOnly) return;
 
     const deltaX = event.clientX - gesture.startX;
     const deltaY = event.clientY - gesture.startY;
