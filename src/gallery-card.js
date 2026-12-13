@@ -1139,14 +1139,22 @@ class GalleryCard extends LitElement {
   }
 
   _closeViewer() {
-    this._hideStripTooltip();
+    this._handleModalClosed();
     const viewer = this.shadowRoot?.querySelector("dialog.viewer");
 
     if (viewer?.open) viewer.close();
-    this._isModalOpen = false;
+  }
+
+  _clearViewerGesture(stage) {
+    this._viewerPointers?.clear();
+    this._viewerGesture = undefined;
+    this._lastViewerTap = 0;
+    stage?.classList.remove("gesturing");
   }
 
   _handleModalClosed() {
+    this._hideStripTooltip();
+    this._clearViewerGesture(this.shadowRoot?.querySelector(".viewer-stage"));
     this._isModalOpen = false;
   }
 
@@ -1266,6 +1274,10 @@ class GalleryCard extends LitElement {
   _handleViewerPointerUp(event) {
     if (!this._viewerPointers.has(event.pointerId)) return;
 
+    if (event.type === "pointercancel") {
+      this._clearViewerGesture(event.currentTarget);
+      return;
+    }
     this._viewerPointers.delete(event.pointerId);
     const gesture = this._viewerGesture;
 

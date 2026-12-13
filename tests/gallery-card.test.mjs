@@ -733,3 +733,23 @@ test("仅临时故障可保留旧清单，不能据此删除", async t => {
   await c._loadResources(hass,true);
   assert.deepEqual(c.resources,[]);
 });
+
+test("系统取消全屏拖动时保留当前项，并清除未完成的手势", t => {
+  const { c } = fixture(t);
+  const stage = { classList: { remove() {}, add() {} }, setPointerCapture() {} };
+  const event = { currentTarget:stage, target:{ closest: () => null }, pointerId:1, clientX:200, clientY:100 };
+  c._viewerPointers = new Map();
+  c._zoom = { scale:1, x:0, y:0 };
+  c._lastViewerTap = Date.now();
+  c._selectResource = () => assert.fail("取消拖动不应切换录像");
+  c._handleViewerPointerDown(event);
+  event.clientX = 20;
+  c._handleViewerPointerMove(event);
+  c._handleViewerPointerUp({ ...event, type:"pointercancel" });
+  assert.equal(c._viewerPointers.size, 0);
+  assert.equal(c._lastViewerTap, 0);
+  c._handleViewerPointerDown(event);
+  c._handleModalClosed();
+  assert.equal(c._viewerPointers.size, 0);
+  assert.equal(c._viewerGesture, undefined);
+});
