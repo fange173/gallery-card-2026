@@ -804,3 +804,16 @@ test("时间线方向键切换时焦点跟随选择，回车不会跳回旧录�
   c._handleResourceKeydown({ key:"Enter", preventDefault() {} }, Number(focused.slice(8)));
   assert.equal(c.currentResourceIndex, 1);
 });
+
+test("双指缩放后抬起一指不触发预览翻页，新单指滑动仍然有效", () => {
+  const c = { ...methods, currentResourceIndex:0, _selectResource(i) { this.currentResourceIndex = i; } };
+  const touch = (...xs) => ({ touches:xs.map(clientX => ({clientX, clientY:100})), preventDefault() {} });
+  c._handleTouchStart(touch(240));
+  c._handleTouchStart(touch(240, 90));
+  c._handleTouchMove(touch(180, 120));
+  c._handleTouchMove(touch(100));
+  assert.equal(c.currentResourceIndex, 0);
+  c._handleTouchStart(touch(240));
+  c._handleTouchMove(touch(100));
+  assert.equal(c.currentResourceIndex, 1);
+});

@@ -1509,12 +1509,18 @@ class GalleryCard extends LitElement {
   }
 
   _handleTouchStart(event) {
-    this.xDown = event.touches[0].clientX;
-    this.yDown = event.touches[0].clientY;
+    const touch = event.touches.length === 1 ? event.touches[0] : null;
+    this.xDown = touch?.clientX;
+    this.yDown = touch?.clientY;
   }
 
   _handleTouchMove(event) {
     if (this.xDown === undefined || this.yDown === undefined) {
+      return;
+    }
+    if (event.touches.length !== 1) {
+      this.xDown = undefined;
+      this.yDown = undefined;
       return;
     }
     const xUp = event.touches[0].clientX;
