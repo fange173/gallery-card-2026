@@ -753,3 +753,23 @@ test("系统取消全屏拖动时保留当前项，并清除未完成的手势",
   assert.equal(c._viewerPointers.size, 0);
   assert.equal(c._viewerGesture, undefined);
 });
+
+test("全屏放大和触摸检查期间暂停自动切换，恢复原比例后继续", t => {
+  const {c} = fixture(t, { slideshow_timer:3 });
+  c._uploadState.open = false;
+  c._slideshowRunning = true;
+  c._isModalOpen = true;
+  c.isConnected = false;
+  let steps = 0;
+  c._selectResource = () => steps++;
+  c._zoom = { scale:2 };
+  methods._doSlideShow.call(c);
+  assert.equal(steps, 0);
+  c._zoom.scale = 1;
+  c._viewerPointers = new Map([[1, {}]]);
+  methods._doSlideShow.call(c);
+  assert.equal(steps, 0);
+  c._viewerPointers.clear();
+  methods._doSlideShow.call(c);
+  assert.equal(steps, 1);
+});

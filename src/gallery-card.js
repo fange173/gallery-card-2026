@@ -887,7 +887,8 @@ class GalleryCard extends LitElement {
     this._clearSlideshowTimer();
     if (!this._slideshowRunning) return;
 
-    if (!firstTime && !this._uploadState?.open && !this._deleteTarget && !this._isPreviewVideoPlaying())
+    const inspecting = this._isModalOpen && (this._zoom.scale > 1 || this._viewerPointers.size > 0);
+    if (!firstTime && !inspecting && !this._uploadState?.open && !this._deleteTarget && !this._isPreviewVideoPlaying())
       this._selectResource(this.currentResourceIndex + 1, true);
 
     if (this.isConnected && this._hasSlideshowTimer()) {
